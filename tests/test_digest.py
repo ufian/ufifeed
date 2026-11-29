@@ -430,6 +430,16 @@ async def test_channel_topics_are_localized_and_weights_use_observed_history(
     store.conn.commit()
     for i in range(50):
         store.upsert_live(busy, {**item, "id": i + 100, "date": now - timedelta(days=1)})
+    for i in range(5):
+        store.upsert_live(
+            science,
+            {
+                **item,
+                "id": i + 100,
+                "date": now - timedelta(days=1),
+                "text": f"Observatory archives: telescope measurements {i}",
+            },
+        )
     for source, body in [
         (slow, "A useful model release"),
         (busy, "US election update"),
@@ -455,6 +465,9 @@ async def test_channel_topics_are_localized_and_weights_use_observed_history(
         assert rows["Blog"]["posts_per_day"] == 0.5
         assert rows["Blog"]["editorial_weight"] > rows["Wire"]["editorial_weight"]
         assert rows["Wire"]["posts_per_day"] == 25.5
+        assert rows["Observatory"]["source_topics"] == ["science"]
+        assert "source_topics" not in rows["Blog"]
+        assert all("Observatory archives" not in record["text"] for record in records)
         return json.dumps(
             {
                 "items": [
@@ -593,3 +606,13 @@ async def test_calendar_week_reuses_daily_analysis_and_rechecks_edits(
         ["First day economy", "Changed second day economy"],
     ]
     reader.sync_all.assert_not_awaited()
+
+
+def test_source_history_breaks_topic_ties_without_overriding_a_clear_match():
+    from ufifeed.digest import extractive_topic, recurring_topics
+
+    profile = recurring_topics(["Inflation fell"] * 4 + ["Weekly note"])
+    assert profile == ["economy"]
+    assert recurring_topics(["Inflation fell"] * 4) == []
+    assert extractive_topic("The AI industry faces inflation", profile) == "economy"
+    assert extractive_topic("Astronomers observed an exoplanet", profile) == "science"

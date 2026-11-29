@@ -586,6 +586,18 @@ class Store:
         ]
         return sorted(set(recent + older)), older[-1] if older else 0
 
+    def channel_history_texts(
+        self, source_id: int, start: datetime, end: datetime, *, limit: int
+    ) -> list[str]:
+        rows = self.conn.execute(
+            """SELECT m.text FROM messages m JOIN sources s ON s.id=m.source_id
+            WHERE m.source_id=? AND m.date>=? AND m.date<? AND m.deleted=0
+                AND s.enabled=1 AND s.kind='channel'
+            ORDER BY m.date DESC, m.id DESC LIMIT ?""",
+            (source_id, stamp(start), stamp(end), limit),
+        )
+        return [self.decrypt(row["text"]) for row in rows]
+
     def channel_rates(self, source_ids: set[int], end: datetime) -> dict[int, float | None]:
         """Observed posts per day, including quiet days, over up to two weeks."""
         cutoff = end - timedelta(days=14)

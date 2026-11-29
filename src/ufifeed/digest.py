@@ -6,6 +6,7 @@ import html
 import json
 import re
 import uuid
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from typing import Literal, get_args
@@ -36,9 +37,10 @@ def editorial_weight(posts_per_day: float | None) -> float:
     return 1.0
 
 
-def extractive_topic(text: str) -> str:
+def matching_topics(text: str) -> list[str]:
     words = set(re.findall(r"[^\W_]+", text.casefold()))
     keywords = news_keywords()
+    topics = []
     for topic in TOPIC_PRIORITY:
         if topic == "russia_ukraine_war" and not words.intersection(keywords["war_context"]):
             continue
@@ -47,8 +49,29 @@ def extractive_topic(text: str) -> str:
             for key in keywords[topic]
             for word in words
         ):
-            return topic
-    return "other"
+            topics.append(topic)
+    return topics
+
+
+def extractive_topic(text: str, recurring: list[str] | None = None) -> str:
+    matches = matching_topics(text)
+    if len(matches) > 1 and matches[0] != "russia_ukraine_war":
+        for topic in recurring or []:
+            if topic in matches:
+                return topic
+    return matches[0] if matches else "other"
+
+
+def recurring_topics(texts: list[str]) -> list[str]:
+    # Keep a channel neutral until enough archived posts support a recurring theme.
+    topics = [extractive_topic(text) for text in texts if text.strip()]
+    if len(topics) < 5:
+        return []
+    return [
+        topic
+        for topic, count in Counter(topics).most_common()
+        if topic != "other" and count >= 3 and count / len(topics) >= 0.3
+    ][:2]
 
 
 class DigestError(Exception):
@@ -202,6 +225,9 @@ async def analyze(
         "a country label when it is the main angle. Merge the same story across sources and "
         "topics. If a topic has material developments, preserve at least one when space allows. "
         "posts_per_day is an observed recent publication rate (null means insufficient history). "
+        "source_topics lists recurring topics inferred from past posts by this source. "
+        "Use this as context for ambiguous headlines. Classify from the actual story, "
+        "including clear changes of subject. Do not infer facts from the source profile. "
         "Use editorial_weight as a modest ranking signal. Give substantive analysis from "
         "infrequent sources extra consideration and avoid volume bias from busy news feeds. "
         "Frequency measures neither credibility nor relevance. Rank by impact, evidence and "
@@ -399,6 +425,8 @@ async def summarize(
             signal = {"posts_per_day": rate, "editorial_weight": editorial_weight(rate)}
             source_signals[record["ref"]] = signal
             record.update(signal)
+            if row.get("source_topics"):
+                record["source_topics"] = row["source_topics"]
     if calendar_zone is None:
         buckets = [records]
     else:
@@ -440,6 +468,13 @@ async def summarize(
                         key=lambda source: source["editorial_weight"],
                     )
                     finding.update(signal)
+                    topics = {
+                        topic
+                        for ref in finding["refs"]
+                        for topic in originals[ref].get("source_topics", [])
+                    }
+                    if topics:
+                        finding["source_topics"] = sorted(topics)
             groups = batches(findings, config.ai.max_input_chars)
             reduced = []
             for group in groups:
@@ -538,7 +573,13 @@ class Digests:
         for key in sorted(streams, key=lambda key: (key != "world", str(key))):
             stream = streams[key]
             if key == "world":
-                self.set_channel_rates(stream, end, zone if publication_window else None)
+                self.set_channel_context(
+                    stream,
+                    start,
+                    end,
+                    zone if publication_window else None,
+                    history_floor=parse(subscriber["joined_at"]) if subscriber else None,
+                )
             if mode == "ai":
                 summaries = await summarize(
                     self.config,
@@ -565,7 +606,11 @@ class Digests:
                 summaries = []
                 topic_counts: dict[str, int] = {}
                 for row in ranked:
-                    topic = extractive_topic(row["text"]) if key == "world" else "other"
+                    topic = (
+                        extractive_topic(row["text"], row.get("source_topics"))
+                        if key == "world"
+                        else "other"
+                    )
                     count = topic_counts.get(topic, 0)
                     if count >= self.config.digest.max_items:
                         continue
@@ -634,24 +679,48 @@ class Digests:
             return [header + "\n\n" + labels["empty"]]
         return parts
 
-    def set_channel_rates(
-        self, rows: list[dict], end: datetime, calendar_zone: ZoneInfo | None
+    def set_channel_context(
+        self,
+        rows: list[dict],
+        start: datetime,
+        end: datetime,
+        calendar_zone: ZoneInfo | None,
+        *,
+        history_floor: datetime | None,
     ) -> None:
         if calendar_zone is None:
-            buckets = [(end, rows)]
+            buckets = [(start, end, rows)]
         else:
             days: dict[date, list[dict]] = {}
             for row in rows:
                 day = parse(row["date"]).astimezone(calendar_zone).date()
                 days.setdefault(day, []).append(row)
             buckets = [
-                (min(end, local_slot(day + timedelta(days=1), "00:00", calendar_zone.key)), bucket)
+                (
+                    local_slot(day, "00:00", calendar_zone.key),
+                    min(end, local_slot(day + timedelta(days=1), "00:00", calendar_zone.key)),
+                    bucket,
+                )
                 for day, bucket in days.items()
             ]
-        for cutoff, bucket in buckets:
-            rates = self.store.channel_rates({row["source_id"] for row in bucket}, cutoff)
+        for history_end, rate_end, bucket in buckets:
+            ids = {row["source_id"] for row in bucket}
+            rates = self.store.channel_rates(ids, rate_end)
+            history_start = history_end - timedelta(days=30)
+            if history_floor:
+                history_start = max(history_start, history_floor)
+            profiles = {
+                source_id: recurring_topics(
+                    self.store.channel_history_texts(
+                        source_id, history_start, history_end, limit=60
+                    )
+                )
+                for source_id in ids
+            }
             for row in bucket:
-                row["posts_per_day"] = rates.get(row["source_id"])
+                source_id = row["source_id"]
+                row["posts_per_day"] = rates.get(source_id)
+                row["source_topics"] = profiles[source_id]
 
     @staticmethod
     def render_entry(summary: dict, labels: dict[str, str]) -> str:
