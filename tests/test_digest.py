@@ -417,13 +417,24 @@ async def test_channel_topics_are_localized_and_weights_use_observed_history(
 
     now = utcnow()
     since = now - timedelta(days=2)
-    slow, busy = -1000000000123, -1000000000456
-    store.sync_folder([{"id": slow, "title": "Blog"}, {"id": busy, "title": "Wire"}], since)
+    slow, busy, science = -1000000000123, -1000000000456, -1000000000789
+    store.sync_folder(
+        [
+            {"id": slow, "title": "Blog"},
+            {"id": busy, "title": "Wire"},
+            {"id": science, "title": "Observatory"},
+        ],
+        since,
+    )
     store.conn.execute("UPDATE sources SET since=?,ai_allowed=1", (since.isoformat(),))
     store.conn.commit()
     for i in range(50):
         store.upsert_live(busy, {**item, "id": i + 100, "date": now - timedelta(days=1)})
-    for source, body in [(slow, "A useful model release"), (busy, "US election update")]:
+    for source, body in [
+        (slow, "A useful model release"),
+        (busy, "US election update"),
+        (science, "A telescope observed an exoplanet"),
+    ]:
         store.upsert_live(source, {**item, "date": now - timedelta(minutes=1), "text": body})
     config.ai.enabled = True
     config.ai.provider = "codex"
@@ -437,6 +448,7 @@ async def test_channel_topics_are_localized_and_weights_use_observed_history(
             "us",
             "economy",
             "ai",
+            "science",
             "other",
         ]
         rows = {record["source"]: record for record in records}
@@ -458,6 +470,12 @@ async def test_channel_topics_are_localized_and_weights_use_observed_history(
                         "topic": "us",
                         "refs": [rows["Wire"]["ref"]],
                     },
+                    {
+                        "title": "An exoplanet was observed",
+                        "text": "The telescope made an observation.",
+                        "topic": "science",
+                        "refs": [rows["Observatory"]["ref"]],
+                    },
                 ]
             }
         )
@@ -466,9 +484,10 @@ async def test_channel_topics_are_localized_and_weights_use_observed_history(
     parts = await Digests(config, credentials, store, None).build(
         now - timedelta(hours=2), now, preview=True
     )
-    assert len(parts) == 2
+    assert len(parts) == 3
     assert parts[0].startswith("<b>США</b>\n") and "Model release" not in parts[0]
     assert parts[1].startswith("<b>AI</b>\n") and "Model release" in parts[1]
+    assert parts[2].startswith("<b>Новости науки</b>\n")
     assert all("AI-сводка" not in part for part in parts)
     assert all("<b>Другие новости</b>" not in part for part in parts)
 

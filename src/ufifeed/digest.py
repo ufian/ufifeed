@@ -21,9 +21,9 @@ from ufifeed.language import LANGUAGES, digest_labels, language_code, news_keywo
 from ufifeed.store import Store
 from ufifeed.timeutil import latest_slot, local_slot, parse, stamp, utcnow
 
-NewsTopic = Literal["russia", "russia_ukraine_war", "us", "economy", "ai", "other"]
+NewsTopic = Literal["russia", "russia_ukraine_war", "us", "economy", "ai", "science", "other"]
 NEWS_TOPICS = get_args(NewsTopic)
-TOPIC_PRIORITY = ("russia_ukraine_war", "ai", "economy", "us", "russia")
+TOPIC_PRIORITY = ("russia_ukraine_war", "ai", "science", "economy", "us", "russia")
 
 
 def editorial_weight(posts_per_day: float | None) -> float:
@@ -194,7 +194,9 @@ async def analyze(
         "Combine reporting from ALL channels into an overall picture, organized by topic. "
         "Set the topic field to exactly one code according to the story's main angle: "
         "russia_ukraine_war for Russia's war against Ukraine, including diplomacy directly "
-        "about it; ai for artificial intelligence; economy for economic, business or market "
+        "about it; ai for artificial intelligence; science for research findings, scientific "
+        "discoveries, and advances in fields such as medicine, physics, or astronomy; economy "
+        "for economic, business or market "
         "developments; us for other news about the United States; russia for other news "
         "about Russia; other for everything else. Prefer the war or a focused topic over "
         "a country label when it is the main angle. Merge the same story across sources and "
