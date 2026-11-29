@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import signal
 from pathlib import Path
@@ -66,8 +65,6 @@ async def run(config: Config, credentials: Credentials) -> None:
         loop.add_signal_handler(signum, stop.set)
     tasks = []
     try:
-        # Polling remains available when the Telegram reading connection is temporarily down.
-        await reader.connect()
         webhook = await bot.get_webhook_info()
         if webhook.url:
             raise ValueError("Bot already has a webhook; use a dedicated bot without a webhook")
@@ -79,7 +76,7 @@ async def run(config: Config, credentials: Credentials) -> None:
                     text="Ufifeed", web_app=WebAppInfo(url=config.miniapp.public_url)
                 ),
             )
-        digests = Digests(config, credentials, store, reader)
+        digests = Digests(config, credentials, store)
         controls = Controls(config, store, reader, digests)
         tasks = [
             asyncio.create_task(reader.run(), name="collector"),
@@ -122,7 +119,5 @@ async def run(config: Config, credentials: Credentials) -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            await reader.client.disconnect()
         await bot.session.close()
         store.close()

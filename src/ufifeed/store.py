@@ -85,7 +85,7 @@ class Store:
         self.conn.executescript(SCHEMA)
         os.chmod(path, 0o600)
         version = self.get("schema_version", 0)
-        if version not in (0, 1, 2, 3):
+        if version not in (0, 1, 2, 3, 4):
             raise ValueError("Unsupported database schema")
         # Fail early on a wrong encryption key, before collecting or sending anything.
         check = self.get("key_check")
@@ -126,6 +126,13 @@ class Store:
                 self.conn.execute("BEGIN IMMEDIATE")
                 self.conn.execute("ALTER TABLE runs ADD COLUMN recipient_id INTEGER")
                 self._set("schema_version", 3)
+
+        if version < 4:
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                self.conn.execute("ALTER TABLE messages ADD COLUMN received_at TEXT")
+                self.conn.execute("CREATE INDEX message_receipt ON messages(received_at)")
+                self._set("schema_version", 4)
 
     @classmethod
     def open(cls, config: Config) -> Store:
@@ -440,8 +447,8 @@ class Store:
         )
         self.conn.execute(
             """INSERT INTO messages(source_id,id,date,edited_at,text,content_hash,
-            reply_to,topic_id,details,reaction_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET
+            reply_to,topic_id,details,reaction_at,received_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,id) DO UPDATE SET
             date=excluded.date,edited_at=excluded.edited_at,text=excluded.text,
             content_hash=excluded.content_hash,
             reply_to=excluded.reply_to,topic_id=excluded.topic_id,
@@ -457,6 +464,7 @@ class Store:
                 item.get("topic_id"),
                 self.encrypt(json.dumps(details, ensure_ascii=False)),
                 reaction_at,
+                stamp(utcnow()),
             ),
         )
         if changed or reactions_changed:
@@ -578,19 +586,6 @@ class Store:
         ]
         return sorted(set(recent + older)), older[-1] if older else 0
 
-    def has_recent_snapshot(self, now: datetime, max_age_seconds: int) -> bool:
-        folder_synced_at = self.get("folder_synced_at")
-        if not folder_synced_at or self.get("folder_error") or self.get("reader_retry_at"):
-            return False
-        cutoff = now - timedelta(seconds=max_age_seconds)
-        return parse(folder_synced_at) >= cutoff and all(
-            source["initialized"]
-            and not source["error"]
-            and source["last_sync"]
-            and parse(source["last_sync"]) >= cutoff
-            for source in self.sources()
-        )
-
     def channel_rates(self, source_ids: set[int], end: datetime) -> dict[int, float | None]:
         """Observed posts per day, including quiet days, over up to two weeks."""
         cutoff = end - timedelta(days=14)
@@ -608,15 +603,23 @@ class Store:
                 rates[row["id"]] = round(row["posts"] / days, 1) if days >= 1 else None
         return rates
 
-    def candidates(self, start: datetime, end: datetime) -> list[dict]:
+    def candidates(self, start: datetime, end: datetime, *, scheduled: bool = False) -> list[dict]:
+        window = (stamp(start), stamp(end))
+        # A late post belongs to the next scheduled window by receipt, exactly once.
+        late = "OR (m.received_at>=? AND m.received_at<? AND m.date<?)" if scheduled else ""
+        as_of = "AND (m.received_at IS NULL OR m.received_at<?)" if scheduled else ""
+        parameters = window * 4
+        if scheduled:
+            parameters += (*window, window[0], window[1])
         rows = self.conn.execute(
-            """SELECT m.*,s.title,s.username,s.ai_allowed,s.kind FROM messages m
+            f"""SELECT m.*,s.title,s.username,s.ai_allowed,s.kind FROM messages m
             JOIN sources s ON s.id=m.source_id WHERE s.enabled=1 AND (
             (m.date>=? AND m.date<?) OR (m.deleted_at>=? AND m.deleted_at<?)
             OR (m.edited_at>=? AND m.edited_at<?)
-            OR (s.kind='group' AND m.reaction_at>=? AND m.reaction_at<?))
+            OR (s.kind='group' AND m.reaction_at>=? AND m.reaction_at<?) {late})
+            {as_of}
             ORDER BY m.date,m.source_id,m.id""",
-            (stamp(start), stamp(end)) * 4,
+            parameters,
         )
         return [
             {

@@ -31,7 +31,7 @@ The latest 100 history messages are reread for edits. Explicit saved-ID verifica
 
 Telegram cannot supply historical versions or restore text deleted before observation. The journal starts with the initial import window; it does not claim a full prior archive. A v1 migration creates baseline snapshots of surviving data, not invented history.
 
-History requests share a 3.2-second pacing gate; pagination is paced too. Concurrent synchronization requests waiting on an ongoing successful pass reuse that pass. `FloodWait` pauses collection without blocking bot controls or delivery of completed digests. The retry timestamp is persisted across restarts; the collector wakes after the pause, and manual previews wait through up to two short pauses (at most 120 seconds each) before reporting incomplete collection. Failed source synchronization prevents the scheduled window from advancing. Partial digests and later supplements are not implemented yet; windows coalesce after recovery.
+History requests share a 3.2-second pacing gate; pagination is paced too. Concurrent synchronization requests waiting on an ongoing successful pass reuse that pass. `FloodWait` pauses collection without blocking bot controls or delivery of completed digests. The retry timestamp is persisted across restarts; the collector wakes after the pause while requests for manual previews continue to read the local archive. Scheduled digests can continue from the local archive during synchronization delays; newly recovered posts first appear in a later window.
 
 ## Selection, language, and AI
 
@@ -60,7 +60,7 @@ One daily schedule supports up to 12 wall-clock times in an IANA zone. Seattle u
 
 Windows are half-open `[previous_end, scheduled_end)`. `/schedule ...` starts at the current moment; `/resume` preserves the prior boundary for catch-up. `/digest` is a preview, bounded by the initial import window, and does not advance scheduled boundaries. Very long downtime is limited by retention.
 
-All active sources synchronize before a digest. Unique `runs.slot` keys prevent duplicate generation. Run metadata, encrypted outbox parts, and window advancement commit atomically. Empty scheduled digests advance the window but are silent by default. AI failures leave the boundary unchanged and appear in `/status`.
+Unique `runs.slot` keys prevent duplicate generation. Run metadata, encrypted outbox parts, and window advancement commit atomically. Empty scheduled digests advance the window but are silent by default. AI failures leave the boundary unchanged and appear in `/status`.
 
 Parts are sent sequentially. Confirmed `sent` parts are never automatically repeated. Known rate-limit rejection honors `retry_after`; permanent rejection becomes `failed`. A timeout/uncertain result becomes `unknown`, as does interrupted `sending` after restart. Later parts of that run wait. `/retry ID confirm` deliberately accepts a possible duplicate; exactly-once delivery is not promised.
 
@@ -68,7 +68,7 @@ Parts are sent sequentially. Confirmed `sent` parts are never automatically repe
 
 ## Storage and access
 
-SQLite WAL with short transactions on the event-loop thread. A filesystem session lock prevents concurrent reader/auth/configure processes. Operational `status` uses a read-only database connection. Metadata schema version is 3. Migration checks the encryption key first, then transactionally adds source classification, message details/deletion timestamps and baseline history. Back up before migration.
+SQLite WAL with short transactions on the event-loop thread. A filesystem session lock prevents concurrent reader/auth/configure processes. Operational `status` uses a read-only database connection. Metadata schema version is 4. Migrations check the encryption key first and apply schema changes transactionally. Back up before migration.
 
 Fernet encrypts message text, sender/media/reaction details, version snapshots, analysis cache and outbox payloads. Its key is separate in `secrets/data.key`. Technical metadata and settings remain plaintext. Telegram sessions, bot credentials, and Codex auth cache are private files, never image layers or Git content. The Codex executable is pinned and verified against the official archive SHA-256.
 
@@ -83,4 +83,4 @@ Tests cover collection/live races, empty initial imports, updates, encryption, m
 Real reader authorization, source access, model access, and delivery are checked separately on the target VM. No test credentials are committed.
 
 
-Closed calendar previews use the retained journal without a Telegram rescan. Current previews also use the journal when the folder and all sources successfully synchronized within the configured reconciliation interval. Calendar previews split analysis into local publication days, with source rates calculated at each day’s cutoff. An encrypted cache keyed by normalized input, prompt, language and provider reuses daily topic findings across day and week requests. Changed messages, reactions or source signals produce new input keys. A week still needs final synthesis across its daily findings. Cache entries expire on the derived-data retention schedule and are cleared by source purge or redaction.
+Scheduled and manual digests read the retained SQLite journal without waiting for Telegram history synchronization. The reader keeps a live connection with automatic reconnect and catch-up, and refreshes history in the background. The first receipt time is stored with each post. Late arrivals join the next scheduled window, while dated previews use publication dates. Calendar previews split analysis into local publication days, with source rates calculated at each day’s cutoff. An encrypted cache keyed by normalized input, prompt, language and provider reuses daily topic findings across day and week requests. Changed messages, reactions or source signals produce new input keys. A week still needs final synthesis across its daily findings. Cache entries expire on the derived-data retention schedule and are cleared by source purge or redaction.

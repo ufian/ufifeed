@@ -426,6 +426,7 @@ class Controls:
                 f"Skipped personal dialogs/bots: {self.store.get('folder_skipped', 0)}\n"
                 f"Skipped protected sources: {self.store.get('folder_protected', 0)}\n"
                 f"Folder sync: {self.store.get('folder_synced_at') or 'not yet completed'}\n"
+                f"Reader connection: {self.store.get('reader_connection') or 'unknown'}\n"
                 f"Folder error: {self.store.get('folder_error') or 'none'}\n"
                 f"Digest error: {self.store.get('digest_error') or 'none'}\n"
                 f"Mode: {self.store.get('mode')}\n"

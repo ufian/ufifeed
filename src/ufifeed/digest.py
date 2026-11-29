@@ -473,8 +473,8 @@ async def summarize(
 
 
 class Digests:
-    def __init__(self, config: Config, credentials: Credentials, store: Store, reader):
-        self.config, self.credentials, self.store, self.reader = config, credentials, store, reader
+    def __init__(self, config: Config, credentials: Credentials, store: Store, _reader=None):
+        self.config, self.credentials, self.store = config, credentials, store
         self.lock = asyncio.Lock()
         self.preparation_started_at: str | None = None
 
@@ -495,11 +495,16 @@ class Digests:
         preview: bool,
         recipient_id: int | None = None,
         publication_window: bool = False,
+        scheduled: bool = False,
     ) -> list[str]:
         source_ids = self.store.selected_sources(recipient_id)
         if recipient_id is not None and not source_ids:
             return []
-        rows = [row for row in self.store.candidates(start, end) if row["source_id"] in source_ids]
+        rows = [
+            row
+            for row in self.store.candidates(start, end, scheduled=scheduled)
+            if row["source_id"] in source_ids
+        ]
         if publication_window:
             rows = [row for row in rows if start <= parse(row["date"]) < end]
         subscriber = self.store.subscriber(recipient_id) if recipient_id is not None else None
@@ -666,26 +671,8 @@ class Digests:
             + "</blockquote>"
         )
 
-    async def sync_for_preview(self) -> None:
-        for attempt in range(3):
-            if await self.reader.sync_all():
-                return
-            retry_at = self.store.get("reader_retry_at")
-            delay = (parse(retry_at) - utcnow()).total_seconds() + 1 if retry_at else 0
-            if attempt == 2 or not 0 < delay <= 120:
-                raise DigestError("Collection is incomplete. Check /status and try later.")
-            await asyncio.sleep(delay)
-
     async def manual(self, window: tuple[datetime, datetime] | None = None) -> int | None:
         async with self.preparation():
-            timezone = self.store.get("schedule")["timezone"]
-            now = utcnow()
-            today = now.astimezone(ZoneInfo(timezone)).date()
-            closed_period = window is not None and window[1] <= local_slot(today, "00:00", timezone)
-            if not closed_period and not self.store.has_recent_snapshot(
-                now, self.config.telegram.reconcile_interval_seconds
-            ):
-                await self.sync_for_preview()
             signature = self.store.input_signature()
             if window is None:
                 end = utcnow()
@@ -696,8 +683,6 @@ class Digests:
                 start = min(start, end)
                 parts = await self.build(start, end, preview=True)
             else:
-                if timezone != self.store.get("schedule")["timezone"]:
-                    raise DigestError("The time zone changed. Choose the date again.")
                 start, end = window
                 parts = await self.build(start, end, preview=True, publication_window=True)
             if signature != self.store.input_signature():
@@ -720,11 +705,6 @@ class Digests:
             owner_start = self.store.last_window_end()
             subscribers = [s for s in self.store.subscribers() if parse(s["window_end"]) < due]
             if due <= owner_start and not subscribers:
-                return
-            if not await self.reader.sync_all():
-                self.store.set("digest_error", "Waiting for source synchronization")
-                return
-            if self.store.get("schedule") != schedule.model_dump():
                 return
             signature = self.store.input_signature()
             owner_error = None
@@ -752,14 +732,19 @@ class Digests:
     async def _schedule_run(
         self, start: datetime, due: datetime, signature: str, *, subscriber: dict | None = None
     ) -> None:
+        original_start = start
         if self.config.storage.retention_days:
             start = max(start, due - timedelta(days=self.config.storage.retention_days))
         recipient_id = subscriber["id"] if subscriber else None
         if recipient_id is None:
-            parts = await self.build(start, due, preview=False)
+            parts = await self.build(start, due, preview=False, scheduled=True)
+            if self.store.last_window_end() != original_start:
+                return
             slot = "daily:" + stamp(due)
         else:
-            parts = await self.build(start, due, preview=False, recipient_id=recipient_id)
+            parts = await self.build(
+                start, due, preview=False, recipient_id=recipient_id, scheduled=True
+            )
             if self.store.subscriber(recipient_id) != subscriber:
                 return
             slot = f"subscriber:{recipient_id}:" + stamp(due)

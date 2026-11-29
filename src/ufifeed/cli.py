@@ -172,7 +172,7 @@ async def configure(config: Config, credentials: Credentials, args) -> None:
                 store.last_window_end(),
                 end - timedelta(hours=config.telegram.initial_history_hours),
             )
-            parts = await Digests(config, credentials, store, reader).build(
+            parts = await Digests(config, credentials, store).build(
                 start,
                 end,
                 preview=True,
@@ -202,6 +202,8 @@ def status(config: Config) -> None:
                 "language",
                 "mode",
                 "folder_error",
+                "reader_connection",
+                "reader_retry_at",
                 "digest_error",
                 "last_ai_input",
                 "ai_progress",

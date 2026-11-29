@@ -191,3 +191,46 @@ async def test_subscriber_cannot_add_private_forward(store, config, credentials)
     with pytest.raises(ReaderError, match="public channels"):
         await reader.add_forwarded_channel(-1000000000999, None, recipient_id=456)
     reader.client.assert_not_awaited()
+
+
+async def test_live_reader_reconnects_and_persists_posts_before_backfill(
+    store, config, credentials, monkeypatch
+):
+    import asyncio
+
+    reader = Reader(config, credentials, store)
+    loop = asyncio.get_running_loop()
+    reader.client = SimpleNamespace(disconnect=AsyncMock())
+    second_pass = asyncio.Event()
+    wait = asyncio.Event()
+    attempts = 0
+
+    async def connect():
+        nonlocal attempts
+        attempts += 1
+        reader.client.disconnected = loop.create_future()
+        if attempts == 1:
+            reader.client.disconnected.set_result(None)
+
+    async def collect():
+        if attempts == 2:
+            message = make_message(17, utcnow())
+            await reader.on_message(SimpleNamespace(chat_id=-1000000000123, message=message, id=17))
+            second_pass.set()
+        await wait.wait()
+
+    monkeypatch.setattr("ufifeed.reader.RECONNECT_INITIAL_SECONDS", 0)
+    monkeypatch.setattr(reader, "connect", connect)
+    monkeypatch.setattr(reader, "reconcile_forever", collect)
+    worker = asyncio.create_task(reader.run())
+    try:
+        await asyncio.wait_for(second_pass.wait(), timeout=2)
+        assert store.get("reader_connection") == "online"
+        assert [row["id"] for row in store.candidates(utcnow() - timedelta(hours=1), utcnow())] == [
+            17
+        ]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    assert store.get("reader_connection") == "offline"
+    assert reader.client.disconnect.await_count == 2

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from ufifeed.timeutil import parse, stamp, utcnow
 
 log = logging.getLogger(__name__)
 HISTORY_INTERVAL_SECONDS = 3.2
+RECONNECT_INITIAL_SECONDS = 5
 
 
 class ReaderError(Exception):
@@ -120,6 +122,7 @@ class Reader:
             flood_sleep_threshold=0,
             request_retries=1,
             sequential_updates=True,
+            catch_up=True,
         )
         self.lock = asyncio.Lock()
         self.wake = asyncio.Event()
@@ -483,6 +486,7 @@ class Reader:
         ids, verification_cursor = self.store.verification_ids(source_id)
         for offset in range(0, len(ids), 100):
             batch = ids[offset : offset + 100]
+            await self.history_pause()
             found = await self.client.get_messages(entity, ids=batch)
             # A malformed/partial result must not turn into false deletion records.
             if len(found) != len(batch):
@@ -565,6 +569,37 @@ class Reader:
             return okay
 
     async def run(self) -> None:
+        retry_delay = RECONNECT_INITIAL_SECONDS
+        while True:
+            collector = None
+            self.store.set("reader_connection", "connecting")
+            try:
+                await self.connect()
+                self.store.set("reader_connection", "online")
+                retry_delay = RECONNECT_INITIAL_SECONDS
+                collector = asyncio.create_task(self.reconcile_forever())
+                disconnected = self.client.disconnected
+                done, _ = await asyncio.wait(
+                    (collector, disconnected), return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    task.result()
+                log.warning("Telegram reader disconnected")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Telegram reader connection failed: %s", type(exc).__name__)
+            finally:
+                if collector is not None:
+                    collector.cancel()
+                    await asyncio.gather(collector, return_exceptions=True)
+                self.store.set("reader_connection", "offline")
+                with contextlib.suppress(Exception):
+                    await self.client.disconnect()
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(120, retry_delay * 2)
+
+    async def reconcile_forever(self) -> None:
         while True:
             self.wake.clear()
             await self.sync_all()

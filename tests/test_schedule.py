@@ -15,44 +15,45 @@ def test_seattle_dst_gap_and_repeated_hour():
     assert next_slot(second_fold, ["01:30"], zone).day == 2
 
 
-async def test_failed_collection_does_not_advance_window(store, config, credentials, monkeypatch):
+async def test_scheduled_digest_uses_sqlite_even_during_reader_cooldown(
+    store, config, credentials, monkeypatch
+):
     now = datetime(2026, 11, 25, 20, tzinfo=UTC)
     monkeypatch.setattr("ufifeed.digest.utcnow", lambda: now)
     store.set("started", True)
     store.set("schedule", {"enabled": True, "times": ["09:00"], "timezone": "America/Los_Angeles"})
     start = now - timedelta(days=3)
     store.set("window_end", stamp(start))
-    reader = SimpleNamespace(sync_all=AsyncMock(return_value=False))
+    store.set("reader_retry_at", stamp(now + timedelta(minutes=20)))
+    reader = SimpleNamespace(sync_all=AsyncMock(side_effect=AssertionError("Unexpected sync")))
     digests = Digests(config, credentials, store, reader)
     await digests.scheduled()
-    assert store.last_window_end() == start
-    assert store.conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
-    reader.sync_all.return_value = True
     await digests.scheduled()
-    await digests.scheduled()
+    reader.sync_all.assert_not_awaited()
     assert store.conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
     assert store.last_window_end() == datetime(2026, 11, 25, 17, tzinfo=UTC)
 
 
-async def test_pause_during_sync_prevents_sending(store, config, credentials, monkeypatch):
+async def test_pause_during_build_prevents_sending(store, config, credentials, monkeypatch):
     now = datetime(2026, 11, 25, 20, tzinfo=UTC)
     monkeypatch.setattr("ufifeed.digest.utcnow", lambda: now)
     store.set("started", True)
     store.set("window_end", stamp(now - timedelta(days=1)))
     store.set("schedule", {"enabled": True, "times": ["09:00"], "timezone": "America/Los_Angeles"})
 
-    async def pause():
+    async def pause(*args, **kwargs):
         schedule = store.get("schedule")
         schedule["enabled"] = False
         store.set("schedule", schedule)
-        return True
+        return ["Never queue this"]
 
-    digests = Digests(config, credentials, store, SimpleNamespace(sync_all=pause))
+    digests = Digests(config, credentials, store, None)
+    digests.build = pause
     await digests.scheduled()
     assert not store.delivery_status()
 
 
-async def test_schedule_reset_during_sync_cannot_move_window_backwards(
+async def test_schedule_reset_during_build_cannot_move_window_backwards(
     store,
     config,
     credentials,
@@ -64,10 +65,26 @@ async def test_schedule_reset_during_sync_cannot_move_window_backwards(
     store.set("window_end", stamp(now - timedelta(days=1)))
     store.set("schedule", {"enabled": True, "times": ["09:00"], "timezone": "America/Los_Angeles"})
 
-    async def reset():
+    async def reset(*args, **kwargs):
         store.set("window_end", stamp(now))
-        return True
+        return ["Never queue this"]
 
-    await Digests(config, credentials, store, SimpleNamespace(sync_all=reset)).scheduled()
+    digests = Digests(config, credentials, store, None)
+    digests.build = reset
+    await digests.scheduled()
     assert store.last_window_end() == now
     assert store.conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0
+
+
+def test_late_post_moves_to_next_scheduled_window(store, monkeypatch):
+    start = datetime(2026, 11, 25, 17, tzinfo=UTC)
+    due = start + timedelta(hours=11)
+    receipt = due + timedelta(minutes=8)
+    later = due + timedelta(hours=13)
+    monkeypatch.setattr("ufifeed.store.utcnow", lambda: receipt)
+    source = store.sources()[0]["id"]
+    store.upsert_live(source, {"id": 123, "date": due - timedelta(minutes=3), "text": "Late"})
+    assert not store.candidates(start, due, scheduled=True)
+    assert [row["text"] for row in store.candidates(due, later, scheduled=True)] == ["Late"]
+    assert not store.candidates(later, later + timedelta(hours=11), scheduled=True)
+    assert [row["text"] for row in store.candidates(start, due)] == ["Late"]
