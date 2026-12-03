@@ -153,8 +153,53 @@ async def test_a_story_lumping_many_posts_together_is_ignored(setup, monkeypatch
     ]
     stories = [{"topic": "us", "refs": list(range(1, 12))}, {"topic": "ai", "refs": [12, 13]}]
     serve(monkeypatch, lambda request: reply(json.dumps({"stories": stories})))
-    result = await triage(
+    result, _ = await triage(
         setup.config, setup.credentials, setup.store, rows, topics=NEWS_TOPICS, guide=""
     )
     assert all("story" not in row and "news_topic" not in row for row in result[:11])
     assert result[11]["story"] == result[12]["story"] and result[11]["news_topic"] == "ai"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_only_doubtful_merges_are_rechecked_by_the_second_model(setup, monkeypatch, fails):
+    from ufifeed.digest import NEWS_TOPICS
+    from ufifeed.triage import triage
+
+    setup.config.openrouter.verify_model = "vendor/checker"
+    rows = [
+        {"id": i, "source_id": -i, "title": "Wire", "date": "2026-12-02", "text": f"Post {i}"}
+        for i in range(1, 8)
+    ]
+    first = {
+        "stories": [
+            {"topic": "us", "refs": [1, 2], "sure": True},
+            {"topic": "ai", "refs": [3, 4], "sure": False},
+            {"topic": "us", "refs": [5], "sure": True},
+            {"topic": "other", "refs": [6]},
+            {"topic": "other", "refs": [7]},
+        ],
+        "maybe": [[2, 5]],
+    }
+
+    def handler(request):
+        body = json.loads(request.content)
+        if body["model"] == "vendor/small":
+            return reply(json.dumps(first))
+        assert body["model"] == "vendor/checker"
+        groups = json.loads(body["messages"][1]["content"])
+        shown = sorted(sorted(post["ref"] for post in g["posts"]) for g in groups)
+        assert shown == [[2, 5], [3, 4]]
+        # The verdict across groups is ignored.
+        return httpx.Response(500) if fails else reply('{"same":[[2,5],[4,5]]}')
+
+    serve(monkeypatch, handler)
+    result, warning = await triage(
+        setup.config, setup.credentials, setup.store, rows, topics=NEWS_TOPICS, guide=""
+    )
+    story = [row["story"] for row in result]
+    assert story[0] == story[1]
+    if fails:
+        assert warning and story[2] == story[3] and story[4] != story[1]
+    else:
+        assert warning is None and story[2] != story[3] and story[4] == story[1]
+    assert story[5] != story[6]

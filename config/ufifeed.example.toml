@@ -47,6 +47,7 @@ max_input_chars = 60000
 enabled = false
 model = "" # An OpenRouter model ID, "vendor/model".
 reasoning_effort = "low" # "", "low", "medium" or "high".
+verify_model = "" # Optional: rechecks the story merges the first model is unsure about.
 # triage: categorize and merge news; groups: group summaries; world: the news summary.
 tasks = ["triage", "groups"]
 daily_call_limit = 100

@@ -95,6 +95,8 @@ class OpenRouter(StrictModel):
     tasks: list[Literal["triage", "groups", "world"]] = Field(
         default_factory=lambda: ["triage", "groups"]
     )
+    # Optional second model that rechecks the story merges the first one is unsure about.
+    verify_model: str = ""
     # How long reasoning models think; empty leaves the model's own default.
     reasoning_effort: Literal["", "low", "medium", "high"] = "low"
     timeout_seconds: int = Field(default=120, ge=30, le=600)

@@ -455,14 +455,14 @@ async def categorize(
 ) -> list[dict]:
     """Triage only improves the selection, so a digest continues on local ranking without it."""
     try:
-        result = await triage(
+        result, warning = await triage(
             config, credentials, store, rows, topics=NEWS_TOPICS, guide=TOPIC_GUIDE
         )
     except OpenRouterError as exc:
         log.warning("News triage failed: %s", type(exc).__name__)
         store.set("triage_error", str(exc))
         return rows
-    store.set("triage_error", None)
+    store.set("triage_error", warning)
     return result
 
 
