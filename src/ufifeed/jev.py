@@ -36,8 +36,9 @@ CONCURRENCY = 8
 # Bounds the cost of an unusually large window; the locally weakest posts are left unlabelled.
 MAX_POSTS = 600
 MAX_CANDIDATES = 40
-TOPIC_TEXT = 1200
-PAIR_TEXT = 600
+# The opening of a post is what the thresholds were measured on; longer text mostly adds cost.
+TOPIC_TEXT = 300
+PAIR_TEXT = 300
 # Only posts that share some words and are close in time are worth asking about.
 MIN_SHARED_STEMS = 3
 MAX_GAP = timedelta(hours=48)
