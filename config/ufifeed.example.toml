@@ -56,11 +56,9 @@ deny_data_collection = true # Only providers that do not store or train on promp
 # API key: secrets/openrouter.key, `ufifeed openrouter-key`, or OPENROUTER_API_KEY.
 
 [jev]
-# Optional: TypeSafe's Jev categorizes posts and merges news instead of `triage` above.
+# Optional: TypeSafe's Jev labels news topics; merging stays with OpenRouter `triage`.
 enabled = false
 model = "jev-1.14.0"
-merge_probability = 0.8 # From here up, two posts are one story.
-split_probability = 0.2 # Below this, they are different; in between verify_model decides.
 daily_call_limit = 3000
 # API key: secrets/typesafe.key or TYPESAFE_API_KEY.
 

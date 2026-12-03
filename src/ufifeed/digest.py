@@ -517,19 +517,33 @@ async def summarize(
 async def categorize(
     config: Config, credentials: Credentials, store: Store, rows: list[dict]
 ) -> list[dict]:
-    """Triage only improves the selection, so a digest continues on local ranking without it."""
-    try:
-        if config.jev.enabled:
-            result, warning = await jev.triage(config, credentials, store, rows)
-        else:
+    """Merge stories and label topics. Both only improve the selection, so a digest
+    continues on local ranking for whatever fails.
+    """
+    result, problems = rows, []
+    if config.openrouter.handles("triage"):
+        try:
             result, warning = await triage(
                 config, credentials, store, rows, topics=NEWS_TOPICS, guide=TOPIC_GUIDE
             )
-    except (OpenRouterError, jev.JevError) as exc:
-        log.warning("News triage failed: %s", type(exc).__name__)
-        store.set("triage_error", str(exc))
-        return rows
-    store.set("triage_error", warning)
+        except OpenRouterError as exc:
+            log.warning("News triage failed: %s", type(exc).__name__)
+            problems.append(str(exc))
+        else:
+            problems += [warning] if warning else []
+    if config.jev.enabled:
+        try:
+            labels = await jev.categorize(config, credentials, store, rows)
+        except jev.JevError as exc:
+            log.warning("News categorization failed: %s", type(exc).__name__)
+            problems.append(str(exc))
+        else:
+            # Jev's topic replaces the triage model's guess.
+            result = [
+                {**row, "news_topic": labels[i]} if i in labels else row
+                for i, row in enumerate(result)
+            ]
+    store.set("triage_error", "; ".join(problems) or None)
     return result
 
 

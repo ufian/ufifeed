@@ -116,15 +116,11 @@ class OpenRouter(StrictModel):
 
 
 class Jev(StrictModel):
-    """Optional TypeSafe decision model that categorizes and merges news."""
+    """Optional TypeSafe decision model that categorizes news posts."""
 
     enabled: bool = False
-    # Pinned: the probability thresholds were chosen for this version.
+    # Pinned: quality was measured on this version.
     model: str = "jev-1.14.0"
-    # Posts are one story from merge_probability up and different below split_probability.
-    # In between, openrouter.verify_model decides when it is configured.
-    merge_probability: float = Field(default=0.8, ge=0.5, le=1)
-    split_probability: float = Field(default=0.2, ge=0, le=0.5)
     timeout_seconds: int = Field(default=30, ge=5, le=120)
     daily_call_limit: int = Field(default=3000, ge=1, le=50000)
 

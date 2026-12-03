@@ -122,19 +122,17 @@ ssh -t ufian@192.168.1.99 /home/ufian/ufifeed/compose run --rm app openrouter-ke
 
 `triage` categorizes channel posts and merges retellings of one story before ranking; `groups` writes group summaries; `world` writes the news summary. With the default tasks a digest uses the main provider once, for the news summary. If triage fails, the digest continues with local ranking and `status` shows `triage_error`; a failed summary request fails the digest, with no fallback to another provider. Message text of AI-enabled sources is sent to OpenRouter and the model provider it routes to; `deny_data_collection` (default) excludes providers that store or train on prompts.
 
-### Jev for categorizing and merging news
+### Jev for news topics
 
-[TypeSafe Jev](https://docs.typesafe.ai) is a decision model that answers with probabilities. It can replace the `triage` task: each channel post is labelled once, and posts that share words and were published within 48 hours are asked about in pairs. Clear answers are used as they are; pairs between the two thresholds go to `openrouter.verify_model` when it is configured. Put the key in a private `state/secrets/typesafe.key` file or set `TYPESAFE_API_KEY`:
+[TypeSafe Jev](https://docs.typesafe.ai) is a decision model that picks from fixed options. It can label the topic of each channel post; each post is sent once and the answer is cached. Merging retellings stays with the OpenRouter `triage` task, whose topics Jev's replace. Put the key in a private `state/secrets/typesafe.key` file or set `TYPESAFE_API_KEY`:
 
 ```toml
 [jev]
 enabled = true
-model = "jev-1.14.0" # Pinned, because the thresholds depend on the version.
-merge_probability = 0.8
-split_probability = 0.2
+model = "jev-1.14.0"
 ```
 
-Channel post text of AI-enabled sources is then sent to TypeSafe; group messages are not. TypeSafe states that it does not train on requests, but there is no equivalent of `deny_data_collection`, and zero data retention is an enterprise option. If Jev fails, the digest continues with local ranking and `status` shows `triage_error`; `last_triage` shows the size and input tokens of the last run.
+The opening of each channel post from AI-enabled sources is then sent to TypeSafe; group messages are not. TypeSafe states that it does not train on requests, but there is no equivalent of `deny_data_collection`, and zero data retention is an enterprise option. If Jev fails, the digest continues with the topics it already has and `status` shows `triage_error`; `last_categorization` shows the size and input tokens of the last run.
 
 Only AI-enabled sources cross any backend boundary. Citation IDs and output structure are checked, but that does not prove the model's factual accuracy. Provider errors retain collected data and leave scheduled windows unadvanced. There is no silent fallback to another provider. Telegram's [content licensing terms](https://telegram.org/tos/content-licensing#large-language-models-and-ai) restrict AI use more broadly than training; see [research](docs/research.md) before enabling sources.
 

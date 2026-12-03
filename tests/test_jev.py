@@ -6,7 +6,7 @@ from pydantic import SecretStr
 
 from ufifeed.config import Config, Credentials
 from ufifeed.digest import NEWS_TOPICS, Digests
-from ufifeed.jev import TOPIC_CRITERIA, JevError, candidate_pairs, link, triage
+from ufifeed.jev import TOPIC_CRITERIA, JevError, categorize
 from ufifeed.timeutil import utcnow
 
 
@@ -44,120 +44,38 @@ def row(number, text, **extra):
     }
 
 
-def model(same, *, roundups=(), calls=None):
-    """Answer like Jev; `same` maps pairs of post texts to a probability."""
-
+def model(topic="economy", calls=None):
     def handler(request):
         assert request.headers["authorization"] == "Bearer ts-test"
         body = json.loads(request.content)
-        assert body["model"] == "jev-1.14.0"
+        assert body["model"] == "jev-1.14.0" and list(body["questions"]) == ["topic"]
+        assert len(body["state"]["text"]) <= 300
         if calls is not None:
             calls.append(body)
-        if "topic" in body["questions"]:
-            noul = 0.9 if body["state"]["text"] in roundups else 0.1
-            answers = {"topic": {"choice": "economy"}, "roundup": {"noul": noul}}
-        else:
-            first = body["state"]["post"]["text"]
-            answers = {
-                key: {
-                    "noul": same.get(
-                        frozenset((first, question["instructions"]["other_post"]["text"])), 0.01
-                    )
-                }
-                for key, question in body["questions"].items()
-            }
-        return httpx.Response(200, json={"answers": answers, "usage": {"input_tokens": 100}})
+        return httpx.Response(
+            200, json={"answers": {"topic": {"choice": topic}}, "usage": {"input_tokens": 100}}
+        )
 
     return handler
-
-
-A = "central bank raised the interest rate today"
-B = "interest rate raised by the central bank"
-C = "central bank interest rate forecast published"
-FAR = "penguins migrate across antarctic glaciers"
 
 
 def test_every_news_topic_has_a_description():
     assert set(TOPIC_CRITERIA) == set(NEWS_TOPICS)
 
 
-def test_only_similar_and_recent_posts_are_compared():
-    rows = [
-        row(1, A),
-        row(2, B),
-        row(3, FAR),
-        row(4, A, date="2026-12-09T10:00:00+00:00"),
-        row(5, A, deleted=1),
-    ]
-    assert candidate_pairs(rows, list(range(5))) == {0: [1]}
-
-
-def test_one_stray_match_does_not_chain_stories():
-    same = {(0, 1): 0.99, (2, 3): 0.99, (1, 2): 0.75}
-    story = link([0, 1, 2, 3], same)
-    assert story[0] == story[1] != story[2] == story[3]
-
-
-async def test_posts_are_labelled_and_merged_once(enabled, credentials, store, monkeypatch):
+async def test_each_post_is_labelled_once(enabled, credentials, store, monkeypatch):
     calls = []
-    same = {frozenset((A, B)): 0.97}
-    serve(monkeypatch, model(same, calls=calls))
-    rows = [row(1, A), row(2, B), row(3, C), row(4, FAR)]
-    result, warning = await triage(enabled, credentials, store, rows)
-    assert warning is None
-    assert result[0]["story"] == result[1]["story"]
-    assert len({r["story"] for r in result}) == 3
-    assert {r["news_topic"] for r in result} == {"economy"}
-    # Four posts, and the two earlier of the three similar ones ask about later ones.
-    assert len(calls) == 6
-    assert store.get("last_triage")["pairs"] == 3
-    await triage(enabled, credentials, store, rows)
-    assert len(calls) == 6
-
-
-async def test_roundups_stay_out_of_stories(enabled, credentials, store, monkeypatch):
-    serve(monkeypatch, model({frozenset((A, B)): 0.99}, roundups=(B,)))
-    result, _ = await triage(enabled, credentials, store, [row(1, A), row(2, B)])
-    assert result[0]["story"] != result[1]["story"]
-
-
-@pytest.mark.parametrize("verdict", ["yes", "no", "failed", "unavailable"])
-async def test_only_unsure_pairs_go_to_the_verifier(
-    enabled, credentials, store, monkeypatch, verdict
-):
-    if verdict != "unavailable":
-        enabled.openrouter.enabled, enabled.openrouter.model = True, "vendor/small"
-        enabled.openrouter.verify_model = "vendor/checker"
-        credentials.openrouter_api_key = SecretStr("or-test")
-    jev = model({frozenset((A, B)): 0.97, frozenset((A, C)): 0.6, frozenset((B, C)): 0.6})
-    checked = []
-
-    def handler(request):
-        if request.url.host == "api.typesafe.ai":
-            return jev(request)
-        body = json.loads(request.content)
-        assert body["model"] == "vendor/checker"
-        checked.extend(json.loads(body["messages"][1]["content"]))
-        if verdict == "failed":
-            return httpx.Response(500)
-        same = [[1, 3], [2, 3]] if verdict == "yes" else []
-        return httpx.Response(
-            200, json={"choices": [{"message": {"content": json.dumps({"same": same})}}]}
-        )
-
-    serve(monkeypatch, handler)
-    rows = [row(1, A), row(2, B), row(3, C)]
-    result, warning = await triage(enabled, credentials, store, rows)
-    assert len(checked) == (0 if verdict == "unavailable" else 2)
-    merged = result[0]["story"] == result[2]["story"]
-    assert merged == (verdict != "no")
-    assert result[0]["story"] == result[1]["story"]
-    assert bool(warning) == (verdict == "failed")
+    serve(monkeypatch, model(calls=calls))
+    rows = [row(1, "Rates went up " * 100), row(2, "  "), row(3, "Penguins")]
+    assert await categorize(enabled, credentials, store, rows) == {0: "economy", 2: "economy"}
+    assert store.get("last_categorization") == {"posts": 2, "requests": 2, "input_tokens": 200}
+    await categorize(enabled, credentials, store, [*rows, row(4, "New post")])
+    assert len(calls) == 3
 
 
 async def test_errors_are_safe_and_busy_responses_retried(enabled, credentials, store, monkeypatch):
     statuses = [529, 429]
-    answer = model({})
+    answer = model()
 
     def handler(request):
         if statuses:
@@ -165,24 +83,44 @@ async def test_errors_are_safe_and_busy_responses_retried(enabled, credentials, 
         return answer(request)
 
     serve(monkeypatch, handler)
-    assert (await triage(enabled, credentials, store, [row(1, A)]))[0][0]["news_topic"]
+    assert await categorize(enabled, credentials, store, [row(1, "One")])
+    serve(monkeypatch, model(topic="sports"))
+    with pytest.raises(JevError, match="invalid answer"):
+        await categorize(enabled, credentials, store, [row(2, "Two")])
     serve(monkeypatch, lambda request: httpx.Response(401, json={"detail": "secret"}))
     with pytest.raises(JevError, match="^TypeSafe rejected the API key$"):
-        await triage(enabled, credentials, store, [row(2, B)])
+        await categorize(enabled, credentials, store, [row(3, "Three")])
     enabled.jev.daily_call_limit = 1
     with pytest.raises(JevError, match="limit"):
-        await triage(enabled, credentials, store, [row(3, C)])
+        await categorize(enabled, credentials, store, [row(4, "Four")])
 
 
-@pytest.mark.parametrize("fails", [False, True])
-async def test_digest_uses_jev_for_news(enabled, credentials, store, item, monkeypatch, fails):
+@pytest.mark.parametrize("broken", [None, "jev", "triage"])
+async def test_jev_topics_join_the_openrouter_story_merging(
+    enabled, credentials, store, item, monkeypatch, broken
+):
+    enabled.openrouter.enabled, enabled.openrouter.model = True, "vendor/small"
+    credentials.openrouter_api_key = SecretStr("or-test")
     store.set("mode", "ai")
+    store.sync_folder(
+        [{"id": -1000000000123, "title": "Wire A"}, {"id": -1000000000456, "title": "Wire B"}],
+        item["date"],
+    )
     with store.conn:
         store.conn.execute("UPDATE sources SET ai_allowed=1")
-    source = store.conn.execute("SELECT id FROM sources").fetchone()[0]
-    store.upsert_live(source, {**item, "text": A})
-    answer = model({})
-    serve(monkeypatch, (lambda request: httpx.Response(402)) if fails else answer)
+    store.upsert_live(-1000000000123, {**item, "text": "Rates went up"})
+    store.upsert_live(-1000000000456, {**item, "text": "The regulator tightened policy"})
+    answer = model()
+
+    def handler(request):
+        if request.url.host == "api.typesafe.ai":
+            return httpx.Response(402) if broken == "jev" else answer(request)
+        if broken == "triage":
+            return httpx.Response(402)
+        content = '{"stories":[{"topic":"us","refs":[1,2]}]}'
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    serve(monkeypatch, handler)
     records = []
 
     async def complete(ai, instructions, sent, schema):
@@ -192,8 +130,14 @@ async def test_digest_uses_jev_for_news(enabled, credentials, store, item, monke
     monkeypatch.setattr("ufifeed.digest.codex_complete", complete)
     digests = Digests(enabled, credentials, store)
     assert await digests.build(item["date"], utcnow(), preview=True)
-    assert records[0].get("topic_hint") == (None if fails else "economy")
-    error = "TypeSafe account has insufficient credits" if fails else None
+    # Merged into one record unless triage failed.
+    assert len(records) == (2 if broken == "triage" else 1)
+    assert records[0]["topic_hint"] == ("us" if broken == "jev" else "economy")
+    error = {
+        None: None,
+        "jev": "TypeSafe account has insufficient credits",
+        "triage": "OpenRouter account has insufficient credits",
+    }[broken]
     assert store.get("triage_error") == error
 
 

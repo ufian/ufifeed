@@ -42,8 +42,7 @@ the config check inside it.
   Do not add AI calls to cover more messages; improve the ranking instead.
 - `openrouter.py` + `triage.py` — optional inexpensive backend: news categorization and story
   merging, and whichever summaries `openrouter.tasks` routes to it.
-- `jev.py` — optional TypeSafe decision model that replaces triage: per-post topics, pairwise
-  "same event" probabilities behind a local word prefilter, unsure pairs to the OpenRouter verifier.
+- `jev.py` — optional TypeSafe decision model that labels news topics, once per post.
 - `codex_provider.py` — runs Codex CLI as a sandboxed, tool-less JSON summarizer.
 - `bot.py` — owner and subscriber commands, outbox delivery.
 - `miniapp.py` + `web/` — HTTP API authenticated by Telegram `initData`; static frontend with no
