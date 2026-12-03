@@ -267,7 +267,8 @@ async def test_journal_lists_rewritten_and_deleted_posts_by_source(
         store.upsert_live(SOURCE, {**item, "id": msg_id, "text": ORIGINAL})
         if final:
             store.upsert_live(SOURCE, {**item, "id": msg_id, "text": final, "edited_at": utcnow()})
-    store.delete_messages(SOURCE, [3])
+    # Message 4 was deleted before its content was ever observed.
+    store.delete_messages(SOURCE, [3, 4])
     async with TestClient(TestServer(miniapp.app)) as client:
 
         async def journal(**query):
@@ -282,7 +283,9 @@ async def test_journal_lists_rewritten_and_deleted_posts_by_source(
         assert deleted["messages"][0]["change"] is None
         assert (await journal(source_id=-42, changed_only=True))["messages"] == []
         state = await (await client.post("/api/state", headers=headers(), json={})).json()
-        assert state["sources"][0]["deleted"] == 1
+        assert state["sources"][0]["deleted"] == 1 and state["journal"]["deleted"] == 2
+        everything = await journal(source_id=SOURCE)
+        assert 4 in [m["id"] for m in everything["messages"]]
 
 
 async def test_change_scan_is_bounded_and_resumable(
@@ -291,7 +294,7 @@ async def test_change_scan_is_bounded_and_resumable(
     item,
     monkeypatch,
 ):
-    monkeypatch.setattr("ufifeed.miniapp.CHANGE_SCAN", 2)
+    monkeypatch.setattr("ufifeed.miniapp.FILTER_SCAN", 2)
     for msg_id in range(1, 6):
         store.upsert_live(SOURCE, {**item, "id": msg_id, "text": ORIGINAL})
         final = REWRITTEN if msg_id == 1 else ORIGINAL + "!"

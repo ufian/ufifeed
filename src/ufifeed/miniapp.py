@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from datetime import date, datetime
 from importlib.resources import files
 from typing import Literal
@@ -25,8 +26,8 @@ from ufifeed.timeutil import calendar_window, stamp, utcnow
 log = logging.getLogger(__name__)
 RECIPIENT = web.RequestKey("recipient_id", int | None)
 JOURNAL_PAGE = 50
-# Comparing versions costs CPU on the shared event loop, so one request inspects a bounded number.
-CHANGE_SCAN = 300
+# Filtering runs on the shared event loop, so one request inspects a bounded number of posts.
+FILTER_SCAN = 300
 
 
 def authenticate(raw: str, token: str, owner_id: int | None, *, now: float | None = None) -> int:
@@ -120,6 +121,8 @@ class MiniApp:
             controls,
         )
         self.digest_task: asyncio.Task | None = None
+        # Whether a deleted post kept any text, so that polling does not decrypt it every time.
+        self.readable: dict[tuple[int, int, str], bool] = {}
         self.app = web.Application(middlewares=[self.boundary], client_max_size=16384)
         self.app.add_routes(
             [
@@ -246,6 +249,22 @@ class MiniApp:
         if revision != self.revision():
             raise web.HTTPConflict(text="Settings changed. Refresh before saving again.")
 
+    def readable_deletions(self) -> Counter[int]:
+        """Deleted posts per source whose text was captured: the ones worth listing."""
+        current = {}
+        counts: Counter[int] = Counter()
+        for row in self.store.conn.execute(
+            "SELECT source_id,id,content_hash,text FROM messages WHERE deleted=1"
+        ):
+            key = (row["source_id"], row["id"], row["content_hash"])
+            readable = self.readable.get(key)
+            if readable is None:
+                readable = bool(self.store.decrypt(row["text"]).strip())
+            current[key] = readable
+            counts[row["source_id"]] += readable
+        self.readable = current
+        return counts
+
     def state_data(self) -> dict:
         sources = self.store.sources(active_only=False)
         counts = {
@@ -254,12 +273,7 @@ class MiniApp:
                 "SELECT source_id,count(*) AS n FROM messages GROUP BY source_id"
             )
         }
-        deleted = {
-            r["source_id"]: r["n"]
-            for r in self.store.conn.execute(
-                "SELECT source_id,count(*) AS n FROM messages WHERE deleted=1 GROUP BY source_id"
-            )
-        }
+        deleted = self.readable_deletions()
         runs = []
         for row in self.store.conn.execute(
             "SELECT * FROM runs WHERE recipient_id IS NULL ORDER BY id DESC LIMIT 10"
@@ -295,7 +309,7 @@ class MiniApp:
                 }
                 | {
                     "messages": counts.get(source["id"], 0),
-                    "deleted": deleted.get(source["id"], 0),
+                    "deleted": deleted[source["id"]],
                 }
                 for source in sources
             ],
@@ -416,7 +430,8 @@ class MiniApp:
             clauses.append("m.rowid<?")
             args.append(data.before)
         where = " AND ".join(clauses) or "1"
-        scan = CHANGE_SCAN if data.changed_only else JOURNAL_PAGE
+        filtered = data.changed_only or data.deleted_only
+        scan = FILTER_SCAN if filtered else JOURNAL_PAGE
         rows = self.store.conn.execute(
             "SELECT m.rowid AS sequence,m.*,s.title FROM messages m "
             f"JOIN sources s ON s.id=m.source_id WHERE {where} ORDER BY m.rowid DESC LIMIT ?",
@@ -428,6 +443,8 @@ class MiniApp:
                 break
             inspected += 1
             text = self.store.decrypt(row["text"])
+            if data.deleted_only and not text.strip():
+                continue
             change = None
             if data.changed_only:
                 original = first_observed_text(self.store, row["source_id"], row["id"])

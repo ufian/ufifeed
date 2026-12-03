@@ -11,7 +11,7 @@ The app never asks for a phone number, Telegram login code, bot token or AI cred
 
 ## Deleted and rewritten posts
 
-The Journal can be filtered by source to deleted posts, or to heavily changed ones: at least 25% of the words (and 40 characters) removed from or added to the first observed text. Both versions are shown with the differences highlighted. Source cards link to these views. Posts changed before the collector first saw them cannot be detected, and media files are not compared.
+The Journal can be filtered by source to deleted posts with captured text (tombstones without any are listed only under all messages), or to heavily changed ones: at least 25% of the words (and 40 characters) removed from or added to the first observed text. Both versions are shown with the differences highlighted. Source cards link to these views. Posts changed before the collector first saw them cannot be detected, and media files are not compared.
 
 ## Network layout
 
