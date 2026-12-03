@@ -43,6 +43,30 @@ TOPIC_GUIDE = (
 )
 
 
+def is_new(row: dict, start: datetime, *, scheduled: bool) -> bool:
+    """Whether a group message is news in this window, not an old one with new reactions."""
+    since = stamp(start)
+    return (
+        row["date"] >= since
+        or bool(row.get("deleted") and (row.get("deleted_at") or "") >= since)
+        or (scheduled and (row.get("received_at") or "") >= since)
+    )
+
+
+def with_parents(fresh: list[dict], older: list[dict]) -> list[dict]:
+    """Add the earlier messages that new ones reply to, marked as background."""
+    available = {row["id"]: row for row in older}
+    result, frontier = list(fresh), fresh
+    for _ in range(3):
+        frontier = [
+            {**available.pop(row["reply_to"]), "context_only": True}
+            for row in frontier
+            if row.get("reply_to") in available
+        ]
+        result.extend(frontier)
+    return result
+
+
 def editorial_weight(posts_per_day: float | None) -> float:
     if posts_per_day is None:
         return 1.0
@@ -227,14 +251,20 @@ async def analyze(
         "novelty first. A story listed in also_reported_by was carried by several sources. "
         "Explain what changed and why it matters, attribute uncertainty and skip ads."
         if profile == "world"
-        else "Summarize discussions in this ONE group chat: main topics, participant positions, "
-        "agreements, decisions and unresolved questions. Use reply/topic context. Pay particular "
+        else "Summarize what participants of this ONE group chat discussed during this period: "
+        "main topics, participant positions, agreements, decisions and unresolved questions. "
+        "Messages marked context_only were posted earlier: use them to understand replies, but "
+        "never summarize or retell them, including the post that opened a thread. Every point "
+        "must cite new messages. already_reported, when present, lists points sent in earlier "
+        "digests: do not repeat them. For a continuing topic report only what is new since then, "
+        "and leave it out when nothing material was added. Return no points if nothing is new. "
+        "Use reply/topic context. Pay particular "
         "attention to messages with many organic reactions relative to this chat; describe what "
         "prompted the response. Reaction counts are not unique voters or proof of agreement. "
         "Paid reactions are a separate signal. Do not mix this group's discussion with other chats."
         " State the substance directly in plain conversational language. No introductory framing, "
         "filler, formal report language or stock conclusions. Do not say that the chat discussed "
-        "something: say what people argued about or decided. In the final summary keep only 1–3 "
+        "something: say what people argued about or decided. Keep at most 3 "
         "important topics, each with a concrete short title and 1–2 short sentences of details. "
         "Do not invent outcomes, implications or next steps. Skip trivial chatter."
     )
@@ -258,7 +288,7 @@ async def analyze(
     key = hashlib.sha256(
         json.dumps(
             {
-                "version": 7,
+                "version": 8,
                 "prompt": system,
                 "records": records,
                 "provider": "openrouter" if cheap else config.ai.provider,
@@ -362,6 +392,11 @@ def ai_record(row: dict, text: str, profile: str) -> dict:
         record.update(posts_per_day=rate, editorial_weight=editorial_weight(rate))
         record["source_topics"] = row.get("source_topics")
         record["topic_hint"] = row.get("news_topic")
+    elif row.get("context_only"):
+        # Background only: keep what links the reply, without signals that invite retelling.
+        record = {"source": record["source"], "date": record["date"], "context_only": True}
+        record.update(message_id=row["id"], reply_to=row.get("reply_to"))
+        text = text[:200]
     else:
         reactions = sorted(row.get("reactions") or [], key=lambda r: r["count"], reverse=True)
         record.update(
@@ -374,7 +409,6 @@ def ai_record(row: dict, text: str, profile: str) -> dict:
                 for r in reactions[:3]
             ],
             paid_reactions=row.get("paid_reactions") or 0,
-            context_only=row.get("context_only", False),
         )
     record = {key: value for key, value in record.items() if value not in (None, False, 0, [])}
     return {**record, "text": text}
@@ -390,6 +424,7 @@ async def summarize(
     profile: str = "world",
     calendar_zone: ZoneInfo | None = None,
     coverage: dict | None = None,
+    already_reported: list[dict] | None = None,
 ) -> list[dict]:
     """Summarize one stream with at most one summary request."""
     language = language_code(language)
@@ -410,15 +445,19 @@ async def summarize(
     def day_of(row: dict) -> date:
         return parse(row["date"]).astimezone(calendar_zone).date()
 
+    budget = (
+        config.openrouter.max_input_chars
+        if uses_openrouter(config, profile)
+        else config.ai.max_input_chars
+    )
+    history = [{"already_reported": already_reported}] if already_reported else []
+    if history:
+        budget = max(1000, budget - len(json.dumps(history, ensure_ascii=False)))
     selected = select(
         rows,
         lambda row, text: ai_record(row, text, profile),
         profile=profile,
-        budget=(
-            config.openrouter.max_input_chars
-            if uses_openrouter(config, profile)
-            else config.ai.max_input_chars
-        ),
+        budget=budget,
         day_of=day_of if calendar_zone else None,
     )
     if not selected:
@@ -437,17 +476,25 @@ async def summarize(
         )
     progress = {"stream": profile, "messages": len(rows), "selected": len(records)}
     store.set("ai_progress", {**progress, "state": "running"})
-    result = await analyze(config, credentials, store, records, language=language, profile=profile)
+    result = await analyze(
+        config, credentials, store, records + history, language=language, profile=profile
+    )
     store.set("ai_progress", {**progress, "state": "done"})
-    return [
+    summaries = [
         {
             "title": item.get("title", ""),
             "topic": item.get("topic", "other"),
             "text": item["text"],
-            "sources": [originals[ref] for ref in dict.fromkeys(item["refs"])],
+            "sources": [
+                originals[ref]
+                for ref in dict.fromkeys(item["refs"])
+                if not originals[ref].get("context_only")
+            ],
         }
         for item in result
     ]
+    # A point resting only on background messages is a retelling of something old.
+    return [summary for summary in summaries if summary["sources"]]
 
 
 async def categorize(
@@ -490,6 +537,7 @@ class Digests:
         recipient_id: int | None = None,
         publication_window: bool = False,
         scheduled: bool = False,
+        reported: dict[int, list[dict]] | None = None,
     ) -> list[str]:
         source_ids = self.store.selected_sources(recipient_id)
         if recipient_id is not None and not source_ids:
@@ -530,6 +578,22 @@ class Digests:
         for key in sorted(streams, key=lambda key: (key != "world", str(key))):
             stream = streams[key]
             coverage: dict[str, int] = {}
+            history: list[dict] = []
+            if key != "world":
+                fresh = [row for row in stream if is_new(row, start, scheduled=scheduled)]
+                if not fresh:
+                    continue
+                if mode != "ai":
+                    stream = fresh
+                elif recipient_id is None and not publication_window:
+                    stream = self.store.with_reply_context(fresh)
+                else:
+                    older = [row for row in stream if not is_new(row, start, scheduled=scheduled)]
+                    stream = with_parents(fresh, older)
+                stream = sorted(stream, key=lambda row: (row["date"], row["id"]))
+                # An explicitly requested calendar period is reported in full.
+                if mode == "ai" and not publication_window:
+                    history = self.store.reported(recipient_id, key)
             if key == "world":
                 self.set_channel_context(
                     stream,
@@ -543,14 +607,20 @@ class Digests:
                     self.config,
                     self.credentials,
                     self.store,
-                    self.store.with_reply_context(stream)
-                    if key != "world" and recipient_id is None and not publication_window
-                    else stream,
+                    stream,
                     language=language,
                     profile="world" if key == "world" else "group",
                     calendar_zone=zone if publication_window else None,
                     coverage=coverage,
+                    already_reported=history,
                 )
+                if key != "world":
+                    if not summaries:
+                        continue
+                    if reported is not None:
+                        reported[key] = [
+                            {"title": item["title"], "text": item["text"]} for item in summaries
+                        ]
             else:
                 ranked = sorted(
                     stream,
@@ -764,14 +834,20 @@ class Digests:
         if self.config.storage.retention_days:
             start = max(start, due - timedelta(days=self.config.storage.retention_days))
         recipient_id = subscriber["id"] if subscriber else None
+        reported: dict[int, list[dict]] = {}
         if recipient_id is None:
-            parts = await self.build(start, due, preview=False, scheduled=True)
+            parts = await self.build(start, due, preview=False, scheduled=True, reported=reported)
             if self.store.last_window_end() != original_start:
                 return
             slot = "daily:" + stamp(due)
         else:
             parts = await self.build(
-                start, due, preview=False, recipient_id=recipient_id, scheduled=True
+                start,
+                due,
+                preview=False,
+                recipient_id=recipient_id,
+                scheduled=True,
+                reported=reported,
             )
             if self.store.subscriber(recipient_id) != subscriber:
                 return
@@ -779,5 +855,12 @@ class Digests:
         if signature != self.store.input_signature():
             return
         self.store.enqueue(
-            slot, start, due, self.store.get("mode"), parts, advance=True, recipient_id=recipient_id
+            slot,
+            start,
+            due,
+            self.store.get("mode"),
+            parts,
+            advance=True,
+            recipient_id=recipient_id,
+            reported=reported,
         )

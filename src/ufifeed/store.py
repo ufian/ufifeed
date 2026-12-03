@@ -14,6 +14,10 @@ from cryptography.fernet import Fernet
 from ufifeed.config import Config
 from ufifeed.timeutil import parse, stamp, utcnow
 
+# Group points already sent, so that a long discussion is only reported when something is new.
+REPORTED_DAYS = 7
+MAX_REPORTED = 12
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sources (
@@ -294,6 +298,7 @@ class Store:
 
     def revoke(self, user_id: int) -> bool:
         with self.conn:
+            self.conn.execute("DELETE FROM meta WHERE key LIKE ?", (f"reported:{user_id}:%",))
             self._expire_recipient(user_id)
             return bool(
                 self.conn.execute("DELETE FROM subscribers WHERE id=?", (user_id,)).rowcount
@@ -344,11 +349,39 @@ class Store:
             self._invalidate_pending()
 
     def _invalidate_pending(self) -> None:
-        self.conn.execute(
+        expired = self.conn.execute(
             "UPDATE outbox SET payload=?,status='expired',error=NULL "
             "WHERE status IN ('pending','failed','unknown')",
             (b"",),
-        )
+        ).rowcount
+        if expired:
+            # Some of what was recorded as reported may never have arrived.
+            self._forget_reported()
+
+    def _reported_entries(self, key: str) -> list[dict]:
+        value = self.get(key)
+        return json.loads(self.decrypt(value.encode())) if value else []
+
+    def reported(self, recipient_id: int | None, source_id: int) -> list[dict]:
+        cutoff = stamp(utcnow() - timedelta(days=REPORTED_DAYS))
+        return [
+            {"title": entry["title"], "text": entry["text"]}
+            for entry in self._reported_entries(f"reported:{recipient_id or 0}:{source_id}")
+            if entry["at"] >= cutoff
+        ]
+
+    def _remember(self, recipient_id: int | None, points: dict[int, list[dict]]) -> None:
+        now = utcnow()
+        cutoff = stamp(now - timedelta(days=REPORTED_DAYS))
+        for source_id, added in points.items():
+            key = f"reported:{recipient_id or 0}:{source_id}"
+            entries = [e for e in self._reported_entries(key) if e["at"] >= cutoff]
+            entries += [{**point, "at": stamp(now)} for point in added]
+            payload = json.dumps(entries[-MAX_REPORTED:], ensure_ascii=False)
+            self._set(key, self.encrypt(payload).decode())
+
+    def _forget_reported(self) -> None:
+        self.conn.execute("DELETE FROM meta WHERE key LIKE 'reported:%'")
 
     def invalidate_pending(self) -> None:
         with self.conn:
@@ -563,6 +596,7 @@ class Store:
                 "DELETE FROM messages WHERE source_id=? AND id=?", (source_id, msg_id)
             )
             self.conn.execute("DELETE FROM analysis_cache")
+            self._forget_reported()
             self._set("content_epoch", self.get("content_epoch", 0) + 1)
             self._invalidate_pending()
 
@@ -706,6 +740,7 @@ class Store:
         *,
         advance: bool,
         recipient_id: int | None = None,
+        reported: dict[int, list[dict]] | None = None,
     ) -> int | None:
         with self.conn:
             cursor = self.conn.execute(
@@ -720,6 +755,8 @@ class Store:
                 "INSERT INTO outbox(run_id,part,payload,next_attempt) VALUES (?,?,?,?)",
                 [(run_id, i, self.encrypt(part), stamp(utcnow())) for i, part in enumerate(parts)],
             )
+            if reported:
+                self._remember(recipient_id, reported)
             if advance and recipient_id is None:
                 self._set("window_end", stamp(end))
             elif advance:
@@ -818,6 +855,12 @@ class Store:
                     (cutoff, cutoff),
                 )
             self.conn.execute("DELETE FROM analysis_cache WHERE created_at<?", (cutoff,))
+            if days:
+                for row in self.conn.execute(
+                    "SELECT key FROM meta WHERE key LIKE 'reported:%'"
+                ).fetchall():
+                    kept = [e for e in self._reported_entries(row[0]) if e["at"] >= cutoff]
+                    self._set(row[0], self.encrypt(json.dumps(kept, ensure_ascii=False)).decode())
             # Keep minimal run keys; remove private payloads and disable retries after retention.
             self.conn.execute(
                 "UPDATE outbox SET payload=?,status='expired',error=NULL WHERE run_id IN "
@@ -830,6 +873,7 @@ class Store:
             self.conn.execute("DELETE FROM message_events WHERE source_id=?", (source_id,))
             self.conn.execute("DELETE FROM messages WHERE source_id=?", (source_id,))
             self.conn.execute("DELETE FROM analysis_cache")
+            self._forget_reported()
             self.conn.execute("UPDATE sources SET ai_allowed=0 WHERE id=?", (source_id,))
             # Digests can combine sources; remove all retained payloads conservatively.
             self.conn.execute("UPDATE outbox SET payload=?,status='expired',error=NULL", (b"",))
