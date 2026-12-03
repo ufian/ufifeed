@@ -331,7 +331,7 @@ async def test_world_and_each_group_have_isolated_summaries_with_reactions_and_c
     assert any(r.get("deleted") for r in calls[0][1])
     chats = {records[0]["source"]: (prompt, records) for prompt, records in calls[1:]}
     prompt, records = chats["Chat A"]
-    assert "organic reactions" in prompt and records[0]["reactions"] == 80
+    assert "organic reactions" in prompt and records[-1]["reactions"] == 80
     assert any(r["text"] == "Original question" and r["context_only"] for r in records)
     assert {r["source"] for r in records} == {"Chat A"}
     assert {r["source"] for r in chats["Chat B"][1]} == {"Chat B"}
