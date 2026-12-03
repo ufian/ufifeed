@@ -205,3 +205,14 @@ async def test_only_doubtful_merges_are_rechecked_by_the_second_model(setup, mon
     else:
         assert warning is None and story[2] != story[3] and story[4] == story[1]
     assert story[5] != story[6]
+
+
+def test_invented_references_are_removed_without_failing_supported_points():
+    from ufifeed.digest import fit_output
+
+    answer = {"items": [{"text": "Kept", "refs": [1, 107]}, {"text": "Invented", "refs": [109]}]}
+    items = json.loads(fit_output(json.dumps(answer), 3, 320, {1, 2}))["items"]
+    assert [(item["text"], item["refs"]) for item in items] == [("Kept", [1])]
+    assert json.loads(fit_output('{"items":[]}', 3, 320, {1})) == {"items": []}
+    with pytest.raises(ValueError):
+        fit_output('{"items":[{"text":"x","refs":[9]}]}', 3, 320, {1})

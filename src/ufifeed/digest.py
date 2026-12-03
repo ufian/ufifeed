@@ -205,20 +205,29 @@ def uses_openrouter(config: Config, profile: str) -> bool:
     return config.openrouter.handles("world" if profile == "world" else "groups")
 
 
-def fit_output(content: str, limit: int, text_limit: int) -> str:
-    """Smaller models overshoot sizes; trim that, while references stay strictly validated."""
+def fit_output(content: str, limit: int, text_limit: int, allowed: set[int]) -> str:
+    """Smaller models overshoot sizes and now and then invent a reference number.
+
+    Unknown references are removed, and so is a point left without any. An answer with
+    no supported point at all is rejected.
+    """
     items = json.loads(content)["items"][:limit]
     fitted = []
     for item in items:
+        refs = [ref for ref in item.get("refs") or [] if ref in allowed][:5]
+        if not refs:
+            continue
         topic = item.get("topic")
         fitted.append(
             {
                 "title": str(item.get("title", ""))[:120],
                 "text": str(item.get("text", ""))[:text_limit],
-                "refs": list(item.get("refs") or [])[:5],
+                "refs": refs,
                 "topic": topic if topic in NEWS_TOPICS else "other",
             }
         )
+    if items and not fitted:
+        raise ValueError("No point cites a known reference")
     return json.dumps({"items": fitted})
 
 
@@ -336,6 +345,7 @@ async def analyze(
                 ),
                 limit,
                 text_limit,
+                allowed,
             )
         elif config.ai.provider == "codex":
             content = await codex_complete(config.ai, system, records, schema)
