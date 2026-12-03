@@ -126,7 +126,12 @@ function renderSources() {
     const card = node("article", undefined, "source-card"); card.append(node("div", source.title, "source-name"), node("p", `${source.kind === "group" ? "Group discussion" : "World news channel"} · ${source.messages} messages`, "muted"));
     const label = node("label", undefined, "check"), check = node("input"); check.type = "checkbox"; check.checked = Boolean(source.ai_allowed);
     check.onchange = () => perform(async () => { const result = await api("action", { action: "ai_source", id: source.id, enabled: check.checked, revision: state.revision }); notice(result.message); await refresh(); }, check);
-    label.append(check, node("span", "AI access")); card.append(label, node("p", source.error || `Last sync: ${date(source.last_sync)}`, source.error ? "warning" : "muted")); $("source-list").append(card);
+    label.append(check, node("span", "AI access")); card.append(label, node("p", source.error || `Last sync: ${date(source.last_sync)}`, source.error ? "warning" : "muted"));
+    const actions = node("div", undefined, "source-actions");
+    for (const [view, title] of [["deleted", `Deleted posts (${source.deleted})`], ["changed", "Heavily changed"]]) {
+      const button = node("button", title, "secondary"); button.type = "button"; button.onclick = () => perform(() => showSource(source.id, view), button); actions.append(button);
+    }
+    card.append(actions); $("source-list").append(card);
   }
   if (!state.sources.some(s => s.enabled)) $("source-list").append(node("div", "No active sources. Choose a folder or wait for synchronization.", "empty"));
 }
@@ -139,23 +144,43 @@ function renderSettings() {
   $("retention-label").textContent = state.retention_days ? `Message history is retained for ${state.retention_days} days.` : "Message history is retained indefinitely. Media files are not downloaded.";
 }
 async function refresh() { state = await api("state"); render(); }
+async function showSource(id, view) {
+  $("journal-source").value = String(id);
+  $("journal-view").value = view;
+  await navigate("journal");
+  window.scrollTo(0, 0);
+}
+function version(title, segments, tag) {
+  const block = node("div", undefined, "version");
+  const body = node("p", undefined, "event-text");
+  for (const [changed, text] of segments) body.append(changed ? node(tag, text) : document.createTextNode(text));
+  if (!segments.length) body.textContent = "No text.";
+  block.append(node("span", title, "eyebrow"), body);
+  return block;
+}
 async function loadJournal(reset = true) {
   const sequence = ++journalRequest;
   const source = $("journal-source").value;
-  const result = await api("journal", { source_id: source ? Number(source) : null, deleted_only: $("deleted-only").checked, before: reset ? 0 : journalCursor });
+  const view = $("journal-view").value;
+  if (reset) { $("messages").replaceChildren(node("div", "Loading…", "empty")); $("more-messages").hidden = true; }
+  const result = await api("journal", { source_id: source ? Number(source) : null, deleted_only: view === "deleted", changed_only: view === "changed", before: reset ? 0 : journalCursor });
   if (sequence !== journalRequest) return;
   if (reset) $("messages").replaceChildren();
+  $("messages").querySelector(".empty")?.remove();
   for (const message of result.messages) {
     const card = node("article", undefined, `message-card${message.deleted ? " deleted" : ""}`);
     const meta = node("div", undefined, "message-meta"); meta.append(node("strong", message.title), node("span", date(message.date)));
     card.append(meta);
     if (message.deleted) card.append(node("span", "Deleted · retained in journal", "badge deleted"));
-    card.append(node("p", message.text || (message.media ? `${message.media} · no text` : "Content was not observed before deletion."), "message-text"));
+    if (message.change) {
+      card.append(node("p", `${message.change.removed}% of the first version removed · ${message.change.added}% of the current text is new`, "muted"),
+        version("FIRST OBSERVED", message.change.original, "del"), version("NOW", message.change.current, "ins"));
+    } else card.append(node("p", message.text || (message.media ? `${message.media} · no text` : "Content was not observed before deletion."), "message-text"));
     const actions = node("div", undefined, "message-actions");
     actions.append(node("span", `${message.reactions ? `${message.reactions} reactions · ` : ""}#${message.id}${message.edited_at ? " · edited" : ""}`, "muted"));
     const button = node("button", "Versions", "secondary"); button.onclick = () => perform(() => openHistory(message), button); actions.append(button); card.append(actions); $("messages").append(card);
   }
-  if (!$("messages").children.length) $("messages").append(node("div", "No matching messages in the journal yet.", "empty"));
+  if (!$("messages").children.length) $("messages").append(node("div", result.next ? "Nothing in this part of the journal. Load more to look further back." : "No matching messages in the journal yet.", "empty"));
   journalCursor = result.next; $("more-messages").hidden = !journalCursor;
 }
 async function openHistory(message, append = false) {
@@ -207,7 +232,7 @@ if (tg?.initData) {
   $("load-folders").onclick = () => perform(async () => { const result = await api("folders"); $("folder-select").replaceChildren(...result.folders.map(f => new Option(f.title, f.id))); $("folder-select").value = state.folder_id; $("folder-picker").hidden = false; }, $("load-folders"));
   $("choose-folder").onclick = () => perform(async () => { const result = await api("action", { action: "folder", id: Number($("folder-select").value), revision: state.revision }); notice(result.message); $("folder-picker").hidden = true; await refresh(); }, $("choose-folder"));
   $("folder-ai").onchange = () => perform(async () => { const result = await api("action", { action: "ai_folder", enabled: $("folder-ai").checked, revision: state.revision }); notice(result.message); await refresh(); }, $("folder-ai"));
-  $("journal-source").onchange = $("deleted-only").onchange = () => perform(() => loadJournal());
+  $("journal-source").onchange = $("journal-view").onchange = () => perform(() => loadJournal());
   $("more-messages").onclick = () => perform(() => loadJournal(false), $("more-messages"));
   $("close-history").onclick = () => $("history-dialog").close();
   $("more-history").onclick = () => perform(() => openHistory(historyMessage, true), $("more-history"));

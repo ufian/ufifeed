@@ -18,11 +18,15 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 
 from ufifeed.config import Config, Credentials, Schedule, StrictModel
 from ufifeed.digest import DigestError, message_link
+from ufifeed.revisions import compare, first_observed_text
 from ufifeed.store import Store
 from ufifeed.timeutil import calendar_window, stamp, utcnow
 
 log = logging.getLogger(__name__)
 RECIPIENT = web.RequestKey("recipient_id", int | None)
+JOURNAL_PAGE = 50
+# Comparing versions costs CPU on the shared event loop, so one request inspects a bounded number.
+CHANGE_SCAN = 300
 
 
 def authenticate(raw: str, token: str, owner_id: int | None, *, now: float | None = None) -> int:
@@ -97,6 +101,7 @@ class DigestQuery(StrictModel):
 class JournalQuery(StrictModel):
     source_id: int | None = None
     deleted_only: bool = False
+    changed_only: bool = False
     before: int = Field(default=0, ge=0)
 
 
@@ -249,6 +254,12 @@ class MiniApp:
                 "SELECT source_id,count(*) AS n FROM messages GROUP BY source_id"
             )
         }
+        deleted = {
+            r["source_id"]: r["n"]
+            for r in self.store.conn.execute(
+                "SELECT source_id,count(*) AS n FROM messages WHERE deleted=1 GROUP BY source_id"
+            )
+        }
         runs = []
         for row in self.store.conn.execute(
             "SELECT * FROM runs WHERE recipient_id IS NULL ORDER BY id DESC LIMIT 10"
@@ -282,7 +293,10 @@ class MiniApp:
                     k: source[k]
                     for k in ("id", "title", "kind", "enabled", "ai_allowed", "last_sync", "error")
                 }
-                | {"messages": counts.get(source["id"], 0)}
+                | {
+                    "messages": counts.get(source["id"], 0),
+                    "deleted": deleted.get(source["id"], 0),
+                }
                 for source in sources
             ],
             "digests": runs,
@@ -393,17 +407,33 @@ class MiniApp:
             args.append(data.source_id)
         if data.deleted_only:
             clauses.append("m.deleted=1")
+        if data.changed_only:
+            clauses.append(
+                "EXISTS (SELECT 1 FROM message_events e WHERE e.source_id=m.source_id "
+                "AND e.message_id=m.id AND e.kind IN ('edited','late_content'))"
+            )
         if data.before:
             clauses.append("m.rowid<?")
             args.append(data.before)
         where = " AND ".join(clauses) or "1"
+        scan = CHANGE_SCAN if data.changed_only else JOURNAL_PAGE
         rows = self.store.conn.execute(
             "SELECT m.rowid AS sequence,m.*,s.title FROM messages m "
-            f"JOIN sources s ON s.id=m.source_id WHERE {where} ORDER BY m.rowid DESC LIMIT 51",
-            args,
+            f"JOIN sources s ON s.id=m.source_id WHERE {where} ORDER BY m.rowid DESC LIMIT ?",
+            (*args, scan + 1),
         ).fetchall()
-        result = []
-        for row in rows[:50]:
+        result, inspected = [], 0
+        for row in rows[:scan]:
+            if len(result) == JOURNAL_PAGE:
+                break
+            inspected += 1
+            text = self.store.decrypt(row["text"])
+            change = None
+            if data.changed_only:
+                original = first_observed_text(self.store, row["source_id"], row["id"])
+                change = compare(original, text)
+                if not change["significant"]:
+                    continue
             details = json.loads(self.store.decrypt(row["details"])) if row["details"] else {}
             result.append(
                 {
@@ -420,14 +450,16 @@ class MiniApp:
                     )
                 }
                 | {
-                    "text": self.store.decrypt(row["text"]),
+                    "text": text,
+                    "change": change,
                     "reactions": details.get("reaction_count") or 0,
                     "media": details.get("media_kind"),
                     "link": message_link(dict(row)),
                 }
             )
+        more = inspected < len(rows)
         return web.json_response(
-            {"messages": result, "next": result[-1]["sequence"] if len(rows) > 50 else None}
+            {"messages": result, "next": rows[inspected - 1]["sequence"] if more else None}
         )
 
     async def history(self, request):

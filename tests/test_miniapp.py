@@ -15,6 +15,7 @@ from ufifeed.bot import Controls
 from ufifeed.config import MiniApp as MiniAppConfig
 from ufifeed.digest import Digests
 from ufifeed.miniapp import MiniApp, authenticate
+from ufifeed.revisions import compare
 from ufifeed.timeutil import utcnow
 
 
@@ -240,3 +241,68 @@ async def test_calendar_week_request_uses_local_dates_and_exposes_elapsed_start(
         gate.set()
         await miniapp.digest_task
         assert store.get("manual_job")["run_id"] == 99
+
+
+SOURCE = -1000000000123
+ORIGINAL = "The ministry confirmed that forty people were detained after the protest on Friday"
+REWRITTEN = "The ministry declined to comment on reports that circulated earlier this week"
+
+
+def test_only_substantial_rewrites_count():
+    change = compare(ORIGINAL, REWRITTEN)
+    assert change["significant"] and change["removed"] > 50
+    assert "".join(text for _, text in change["original"]) == ORIGINAL
+    assert "".join(text for _, text in change["current"]) == REWRITTEN
+    assert not compare(ORIGINAL, ORIGINAL.replace("forty", "fourty"))["significant"]
+    assert not compare(ORIGINAL, "  ".join(ORIGINAL.split()))["significant"]
+    assert compare(ORIGINAL, "")["significant"]
+
+
+async def test_journal_lists_rewritten_and_deleted_posts_by_source(
+    miniapp,
+    store,
+    item,
+):
+    for msg_id, final in ((1, REWRITTEN), (2, ORIGINAL + "."), (3, None)):
+        store.upsert_live(SOURCE, {**item, "id": msg_id, "text": ORIGINAL})
+        if final:
+            store.upsert_live(SOURCE, {**item, "id": msg_id, "text": final, "edited_at": utcnow()})
+    store.delete_messages(SOURCE, [3])
+    async with TestClient(TestServer(miniapp.app)) as client:
+
+        async def journal(**query):
+            response = await client.post("/api/journal", headers=headers(), json=query)
+            return await response.json()
+
+        changed = await journal(source_id=SOURCE, changed_only=True)
+        assert [m["id"] for m in changed["messages"]] == [1] and changed["next"] is None
+        assert changed["messages"][0]["change"]["added"] > 50
+        deleted = await journal(source_id=SOURCE, deleted_only=True)
+        assert [m["id"] for m in deleted["messages"]] == [3]
+        assert deleted["messages"][0]["change"] is None
+        assert (await journal(source_id=-42, changed_only=True))["messages"] == []
+        state = await (await client.post("/api/state", headers=headers(), json={})).json()
+        assert state["sources"][0]["deleted"] == 1
+
+
+async def test_change_scan_is_bounded_and_resumable(
+    miniapp,
+    store,
+    item,
+    monkeypatch,
+):
+    monkeypatch.setattr("ufifeed.miniapp.CHANGE_SCAN", 2)
+    for msg_id in range(1, 6):
+        store.upsert_live(SOURCE, {**item, "id": msg_id, "text": ORIGINAL})
+        final = REWRITTEN if msg_id == 1 else ORIGINAL + "!"
+        store.upsert_live(SOURCE, {**item, "id": msg_id, "text": final, "edited_at": utcnow()})
+    found, before, requests = [], 0, 0
+    async with TestClient(TestServer(miniapp.app)) as client:
+        while before is not None:
+            response = await client.post(
+                "/api/journal", headers=headers(), json={"changed_only": True, "before": before}
+            )
+            data = await response.json()
+            found += [m["id"] for m in data["messages"]]
+            before, requests = data["next"], requests + 1
+    assert found == [1] and requests == 3
