@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from ufifeed import jev
 from ufifeed.codex_provider import CodexError
 from ufifeed.codex_provider import complete as codex_complete
 from ufifeed.config import Config, Credentials, Schedule
@@ -451,7 +452,7 @@ async def summarize(
             {**row, "editorial_weight": editorial_weight(row.get("posts_per_day"))} for row in rows
         ]
 
-    if profile == "world" and config.openrouter.handles("triage"):
+    if profile == "world" and (config.jev.enabled or config.openrouter.handles("triage")):
         rows = await categorize(config, credentials, store, rows)
 
     def day_of(row: dict) -> date:
@@ -518,10 +519,13 @@ async def categorize(
 ) -> list[dict]:
     """Triage only improves the selection, so a digest continues on local ranking without it."""
     try:
-        result, warning = await triage(
-            config, credentials, store, rows, topics=NEWS_TOPICS, guide=TOPIC_GUIDE
-        )
-    except OpenRouterError as exc:
+        if config.jev.enabled:
+            result, warning = await jev.triage(config, credentials, store, rows)
+        else:
+            result, warning = await triage(
+                config, credentials, store, rows, topics=NEWS_TOPICS, guide=TOPIC_GUIDE
+            )
+    except (OpenRouterError, jev.JevError) as exc:
         log.warning("News triage failed: %s", type(exc).__name__)
         store.set("triage_error", str(exc))
         return rows

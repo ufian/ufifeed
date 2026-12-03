@@ -219,6 +219,7 @@ def status(config: Config) -> None:
                 "reader_retry_at",
                 "digest_error",
                 "triage_error",
+                "last_triage",
                 "last_ai_input",
                 "ai_progress",
             )

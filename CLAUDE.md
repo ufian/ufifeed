@@ -42,6 +42,8 @@ the config check inside it.
   Do not add AI calls to cover more messages; improve the ranking instead.
 - `openrouter.py` + `triage.py` — optional inexpensive backend: news categorization and story
   merging, and whichever summaries `openrouter.tasks` routes to it.
+- `jev.py` — optional TypeSafe decision model that replaces triage: per-post topics, pairwise
+  "same event" probabilities behind a local word prefilter, unsure pairs to the OpenRouter verifier.
 - `codex_provider.py` — runs Codex CLI as a sandboxed, tool-less JSON summarizer.
 - `bot.py` — owner and subscriber commands, outbox delivery.
 - `miniapp.py` + `web/` — HTTP API authenticated by Telegram `initData`; static frontend with no
@@ -82,7 +84,7 @@ Data flow: reader → `messages` / `message_events` → `Digests.build` → `run
   bump its `version` when cached results become invalid for another reason.
 - New digest language: update `LANGUAGES`, add `locales/<code>.json`, and update the Mini App
   `Settings.language` type and `configure --language` choices.
-- New news topic: `NewsTopic`, `TOPIC_PRIORITY`, `news_keywords.json`, every locale and the prompt.
+- New news topic: `NewsTopic`, `TOPIC_PRIORITY`, `news_keywords.json`, `jev.TOPIC_CRITERIA`, every locale and the prompt.
 - Codex upgrade: change `VERSION` and `SHA256` in `scripts/install_codex.py`, then check
   `DISABLED_FEATURES`.
 - Tests use synthetic Telegram clients and fixtures from `tests/conftest.py`; no real credentials.

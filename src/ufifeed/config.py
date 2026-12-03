@@ -115,6 +115,20 @@ class OpenRouter(StrictModel):
         return self.enabled and task in self.tasks
 
 
+class Jev(StrictModel):
+    """Optional TypeSafe decision model that categorizes and merges news."""
+
+    enabled: bool = False
+    # Pinned: the probability thresholds were chosen for this version.
+    model: str = "jev-1.14.0"
+    # Posts are one story from merge_probability up and different below split_probability.
+    # In between, openrouter.verify_model decides when it is configured.
+    merge_probability: float = Field(default=0.8, ge=0.5, le=1)
+    split_probability: float = Field(default=0.2, ge=0, le=0.5)
+    timeout_seconds: int = Field(default=30, ge=5, le=120)
+    daily_call_limit: int = Field(default=3000, ge=1, le=50000)
+
+
 class MiniApp(StrictModel):
     enabled: bool = False
     public_url: str = ""
@@ -148,12 +162,15 @@ class Config(StrictModel):
     schedule: Schedule = Field(default_factory=Schedule)
     ai: AI = Field(default_factory=AI)
     openrouter: OpenRouter = Field(default_factory=OpenRouter)
+    jev: Jev = Field(default_factory=Jev)
     miniapp: MiniApp = Field(default_factory=MiniApp)
 
     @model_validator(mode="after")
     def openrouter_needs_ai(self) -> Config:
         if self.openrouter.enabled and not self.ai.enabled:
             raise ValueError("OpenRouter extends AI mode; enable ai as well")
+        if self.jev.enabled and not self.ai.enabled:
+            raise ValueError("Jev extends AI mode; enable ai as well")
         return self
 
     @classmethod
@@ -168,14 +185,18 @@ class Credentials(BaseModel):
     bot_token: SecretStr = SecretStr("")
     ai_api_key: SecretStr = SecretStr("")
     openrouter_api_key: SecretStr = SecretStr("")
+    typesafe_api_key: SecretStr = SecretStr("")
 
     @classmethod
     def load(
         cls, path: Path = Path("secrets/credentials.json"), *, bot_required: bool = True
     ) -> Credentials:
         saved = json.loads(path.read_text()) if path.exists() else {}
-        key_file = path.parent / "openrouter.key"
-        openrouter_file = key_file.read_text().strip() if key_file.exists() else ""
+
+        def key_file(name: str) -> str:
+            file = path.parent / name
+            return file.read_text().strip() if file.exists() else ""
+
         data = {
             "api_id": os.environ.get("TELEGRAM_API_ID") or saved.get("api_id", ""),
             "api_hash": os.environ.get("TELEGRAM_API_HASH") or saved.get("api_hash", ""),
@@ -183,7 +204,10 @@ class Credentials(BaseModel):
             "ai_api_key": os.environ.get("AI_API_KEY") or saved.get("ai_api_key", ""),
             "openrouter_api_key": os.environ.get("OPENROUTER_API_KEY")
             or saved.get("openrouter_api_key", "")
-            or openrouter_file,
+            or key_file("openrouter.key"),
+            "typesafe_api_key": os.environ.get("TYPESAFE_API_KEY")
+            or saved.get("typesafe_api_key", "")
+            or key_file("typesafe.key"),
         }
         if not data["api_id"] or not data["api_hash"] or (bot_required and not data["bot_token"]):
             raise ValueError("Set TELEGRAM_API_ID, TELEGRAM_API_HASH and TELEGRAM_BOT_TOKEN")
