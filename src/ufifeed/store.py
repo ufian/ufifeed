@@ -14,9 +14,12 @@ from cryptography.fernet import Fernet
 from ufifeed.config import Config
 from ufifeed.timeutil import parse, stamp, utcnow
 
-# Group points already sent, so that a long discussion is only reported when something is new.
+# Points already sent, so that a long-running topic is only reported when something is new.
 REPORTED_DAYS = 7
-MAX_REPORTED = 12
+WORLD_HISTORY = 0  # Stands in for a source ID: the combined news stream of all channels.
+MAX_REPORTED_WORLD = 40
+MAX_REPORTED_GROUP = 12
+MAX_REPORTED_CHARS = 300
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -376,8 +379,12 @@ class Store:
         for source_id, added in points.items():
             key = f"reported:{recipient_id or 0}:{source_id}"
             entries = [e for e in self._reported_entries(key) if e["at"] >= cutoff]
-            entries += [{**point, "at": stamp(now)} for point in added]
-            payload = json.dumps(entries[-MAX_REPORTED:], ensure_ascii=False)
+            entries += [
+                {"title": p["title"], "text": p["text"][:MAX_REPORTED_CHARS], "at": stamp(now)}
+                for p in added
+            ]
+            limit = MAX_REPORTED_WORLD if source_id == WORLD_HISTORY else MAX_REPORTED_GROUP
+            payload = json.dumps(entries[-limit:], ensure_ascii=False)
             self._set(key, self.encrypt(payload).decode())
 
     def _forget_reported(self) -> None:

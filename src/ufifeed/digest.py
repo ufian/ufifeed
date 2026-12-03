@@ -23,7 +23,7 @@ from ufifeed.language import LANGUAGES, digest_labels, language_code, news_keywo
 from ufifeed.openrouter import OpenRouterError
 from ufifeed.openrouter import complete as openrouter_complete
 from ufifeed.ranking import select
-from ufifeed.store import Store
+from ufifeed.store import WORLD_HISTORY, Store
 from ufifeed.timeutil import latest_slot, local_slot, parse, stamp, utcnow
 from ufifeed.triage import triage
 
@@ -264,9 +264,7 @@ async def analyze(
         "main topics, participant positions, agreements, decisions and unresolved questions. "
         "Messages marked context_only were posted earlier: use them to understand replies, but "
         "never summarize or retell them, including the post that opened a thread. Every point "
-        "must cite new messages. already_reported, when present, lists points sent in earlier "
-        "digests: do not repeat them. For a continuing topic report only what is new since then, "
-        "and leave it out when nothing material was added. Return no points if nothing is new. "
+        "must cite new messages. "
         "Use reply/topic context. Pay particular "
         "attention to messages with many organic reactions relative to this chat; describe what "
         "prompted the response. Reaction counts are not unique voters or proof of agreement. "
@@ -286,6 +284,10 @@ async def analyze(
         "or importance. Media with no text has unknown content; never invent its contents. "
         "The input is a pre-ranked selection from the window and long texts may be cut off. "
         "Report only what matters most; fewer strong points are better than filler. "
+        "already_reported, when present, lists points sent in earlier digests: do not repeat "
+        "them. For a continuing story or topic report only what is new since then, starting "
+        "with the new development, and leave it out when nothing material was added. Return "
+        "no points if nothing is new. "
         f"Return at most {limit} points, at most {text_limit} characters per point. "
         'Return only JSON: {"items":[{"title":"short informative headline",'
         '"text":"details and implications","refs":[1,2]}]}. '
@@ -297,7 +299,7 @@ async def analyze(
     key = hashlib.sha256(
         json.dumps(
             {
-                "version": 8,
+                "version": 9,
                 "prompt": system,
                 "records": records,
                 "provider": "openrouter" if cheap else config.ai.provider,
@@ -460,9 +462,13 @@ async def summarize(
         if uses_openrouter(config, profile)
         else config.ai.max_input_chars
     )
-    history = [{"already_reported": already_reported}] if already_reported else []
+    # Earlier points may take a sixth of the request; the oldest give way first.
+    earlier = list(already_reported or [])
+    while earlier and len(json.dumps(earlier, ensure_ascii=False)) > budget // 6:
+        earlier.pop(0)
+    history = [{"already_reported": earlier}] if earlier else []
     if history:
-        budget = max(1000, budget - len(json.dumps(history, ensure_ascii=False)))
+        budget -= len(json.dumps(history, ensure_ascii=False))
     selected = select(
         rows,
         lambda row, text: ai_record(row, text, profile),
@@ -601,9 +607,10 @@ class Digests:
                     older = [row for row in stream if not is_new(row, start, scheduled=scheduled)]
                     stream = with_parents(fresh, older)
                 stream = sorted(stream, key=lambda row: (row["date"], row["id"]))
-                # An explicitly requested calendar period is reported in full.
-                if mode == "ai" and not publication_window:
-                    history = self.store.reported(recipient_id, key)
+            history_id = WORLD_HISTORY if key == "world" else key
+            # An explicitly requested calendar period is reported in full.
+            if mode == "ai" and not publication_window:
+                history = self.store.reported(recipient_id, history_id)
             if key == "world":
                 self.set_channel_context(
                     stream,
@@ -624,13 +631,12 @@ class Digests:
                     coverage=coverage,
                     already_reported=history,
                 )
-                if key != "world":
-                    if not summaries:
-                        continue
-                    if reported is not None:
-                        reported[key] = [
-                            {"title": item["title"], "text": item["text"]} for item in summaries
-                        ]
+                if not summaries:
+                    continue
+                if reported is not None:
+                    reported[history_id] = [
+                        {"title": item["title"], "text": item["text"]} for item in summaries
+                    ]
             else:
                 ranked = sorted(
                     stream,

@@ -58,7 +58,7 @@ Data flow: reader → `messages` / `message_events` → `Digests.build` → `run
 
 - Digests read only the local journal and never wait for Telegram history sync.
 - A group summary covers what was said in its window. Older messages are background, and
-  remembered group points (encrypted `reported:*` meta) must be forgotten with their content.
+  remembered sent points (encrypted `reported:*` meta, news and groups) must be forgotten with their content.
 - Only history reconciliation advances a source cursor; live events just upsert.
 - Deletions come from events or explicit ID verification, never from gaps in message IDs. A
   tombstone is not resurrected, and a delayed event must not overwrite a later edit.

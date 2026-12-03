@@ -102,3 +102,41 @@ async def test_a_long_discussion_only_reports_what_is_new(digests, store, item, 
 
     store.redact(GROUP, 1)
     assert store.reported(None, GROUP) == []
+
+
+async def test_news_that_continues_only_reports_what_is_new(digests, store, item, monkeypatch):
+    channel = -1000000000999
+    store.sync_folder([{"id": channel, "title": "Wire"}], item["date"] - timedelta(days=10))
+    with store.conn:
+        store.conn.execute("UPDATE sources SET ai_allowed=1")
+
+    def publish(msg_id, text, age):
+        date = utcnow() - age
+        store.upsert_live(channel, {**item, "id": msg_id, "date": date, "text": text})
+        with store.conn:
+            store.conn.execute(
+                "UPDATE messages SET received_at=? WHERE id=?", (stamp(date), msg_id)
+            )
+
+    publish(1, "Talks begin " + "detail " * 100, timedelta(hours=3))
+    store.set("window_end", stamp(utcnow() - timedelta(hours=5)))
+    long = "Talks begin " + "detail " * 100
+    calls = model(monkeypatch, lambda r: [{"title": "Talks", "text": long, "refs": [r[0]["ref"]]}])
+    end = utcnow() - timedelta(hours=2)
+    await digests._schedule_run(store.last_window_end(), end, store.input_signature())
+    (kept,) = store.reported(None, 0)
+    assert kept["title"] == "Talks" and len(kept["text"]) == 300
+
+    publish(2, "Talks continue", timedelta(hours=1))
+    calls = model(monkeypatch, lambda r: [])
+    runs = store.conn.execute("SELECT count(*) FROM runs").fetchone()[0]
+    await digests._schedule_run(end, utcnow(), store.input_signature())
+    assert calls[0][-1] == {"already_reported": [kept]}
+    # Nothing new: the window still advances, with no message to deliver.
+    assert store.conn.execute("SELECT count(*) FROM runs").fetchone()[0] == runs + 1
+    assert store.conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
+
+    # A requested calendar period is reported in full.
+    calls = model(monkeypatch, lambda r: [])
+    await digests.manual((utcnow() - timedelta(days=1), utcnow()))
+    assert "already_reported" not in json.dumps(calls[0])
