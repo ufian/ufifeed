@@ -66,6 +66,7 @@ async def test_triage_merges_news_and_groups_use_openrouter(setup, item, monkeyp
         body = json.loads(request.content)
         assert body["model"] == "vendor/small"
         assert body["provider"] == {"data_collection": "deny"}
+        assert body["reasoning"] == {"effort": "low"}
         requests.append(body)
         if "into stories" in body["messages"][0]["content"]:
             return reply('{"stories":[{"topic":"economy","refs":[1,2,77]}]}')
@@ -140,3 +141,20 @@ def test_key_can_come_from_its_own_file(tmp_path, monkeypatch):
     assert not Credentials.load(path).openrouter_api_key.get_secret_value()
     (tmp_path / "openrouter.key").write_text("or-test\n")
     assert Credentials.load(path).openrouter_api_key.get_secret_value() == "or-test"
+
+
+async def test_a_story_lumping_many_posts_together_is_ignored(setup, monkeypatch):
+    from ufifeed.digest import NEWS_TOPICS
+    from ufifeed.triage import triage
+
+    rows = [
+        {"id": i, "source_id": -1, "title": "Wire", "date": "2026-12-02", "text": f"Post {i}"}
+        for i in range(1, 15)
+    ]
+    stories = [{"topic": "us", "refs": list(range(1, 12))}, {"topic": "ai", "refs": [12, 13]}]
+    serve(monkeypatch, lambda request: reply(json.dumps({"stories": stories})))
+    result = await triage(
+        setup.config, setup.credentials, setup.store, rows, topics=NEWS_TOPICS, guide=""
+    )
+    assert all("story" not in row and "news_topic" not in row for row in result[:11])
+    assert result[11]["story"] == result[12]["story"] and result[11]["news_topic"] == "ai"

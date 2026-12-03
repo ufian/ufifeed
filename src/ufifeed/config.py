@@ -95,6 +95,8 @@ class OpenRouter(StrictModel):
     tasks: list[Literal["triage", "groups", "world"]] = Field(
         default_factory=lambda: ["triage", "groups"]
     )
+    # How long reasoning models think; empty leaves the model's own default.
+    reasoning_effort: Literal["", "low", "medium", "high"] = "low"
     timeout_seconds: int = Field(default=120, ge=30, le=600)
     daily_call_limit: int = Field(default=100, ge=1, le=1000)
     max_input_chars: int = Field(default=60000, ge=1000, le=200000)

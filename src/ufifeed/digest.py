@@ -264,6 +264,7 @@ async def analyze(
                 "provider": "openrouter" if cheap else config.ai.provider,
                 "model": config.openrouter.model if cheap else config.ai.model,
                 "url": "" if cheap else config.ai.base_url,
+                **({"reasoning": config.openrouter.reasoning_effort} if cheap else {}),
             },
             sort_keys=True,
             ensure_ascii=False,

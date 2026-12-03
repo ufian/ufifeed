@@ -13,6 +13,8 @@ from ufifeed.ranking import scores
 from ufifeed.store import Store
 
 TEXT_LIMIT = 300
+# One event rarely fills more posts than this; a bigger "story" is a model lumping posts together.
+MAX_STORY_POSTS = 10
 
 
 class Story(BaseModel):
@@ -67,7 +69,13 @@ async def triage(
     )
     key = hashlib.sha256(
         json.dumps(
-            {"triage": 1, "prompt": system, "records": records, "model": config.openrouter.model},
+            {
+                "triage": 1,
+                "prompt": system,
+                "records": records,
+                "model": config.openrouter.model,
+                "reasoning": config.openrouter.reasoning_effort,
+            },
             sort_keys=True,
             ensure_ascii=False,
         ).encode()
@@ -95,6 +103,9 @@ async def triage(
     result = list(rows)
     labelled: set[int] = set()
     for number, story in enumerate(stories):
+        if len(set(story["refs"])) > MAX_STORY_POSTS:
+            # Neither the grouping nor the shared topic can be trusted.
+            continue
         for ref in story["refs"]:
             if 1 <= ref <= len(indexes) and ref not in labelled:
                 labelled.add(ref)

@@ -34,9 +34,12 @@ async def complete(
             {"role": "system", "content": system},
             {"role": "user", "content": json.dumps(records, ensure_ascii=False)},
         ],
-        "max_tokens": 8000,
+        # Reasoning tokens count too: too small a limit cuts the answer off.
+        "max_tokens": 16000,
         "response_format": {"type": "json_object"},
     }
+    if settings.reasoning_effort:
+        payload["reasoning"] = {"effort": settings.reasoning_effort}
     if settings.deny_data_collection:
         payload["provider"] = {"data_collection": "deny"}
     try:

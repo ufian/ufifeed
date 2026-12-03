@@ -111,6 +111,7 @@ An inexpensive [OpenRouter](https://openrouter.ai) model can take over part of t
 [openrouter]
 enabled = true
 model = "vendor/model" # Choose a model ID on openrouter.ai.
+reasoning_effort = "low" # Keeps reasoning models quick and their answers complete.
 tasks = ["triage", "groups"]
 ```
 
