@@ -27,6 +27,9 @@ class Storage(StrictModel):
 class Telegram(StrictModel):
     session_path: Path = Path("secrets/reader.session")
     initial_history_hours: int = Field(default=24, ge=1, le=168)
+    # New posts arrive as live updates; history is only re-read this often to fill gaps.
+    catchup_interval_hours: int = Field(default=6, ge=1, le=24)
+    # Accepted so existing configurations keep loading; no longer used.
     reconcile_interval_seconds: int = Field(default=300, ge=30)
     folder_id: int | None = Field(default=None, gt=0)
 
@@ -72,7 +75,7 @@ class AI(StrictModel):
     codex_path: str = "/usr/local/bin/codex"
     timeout_seconds: int = Field(default=180, ge=30, le=600)
     daily_call_limit: int = Field(default=100, ge=1, le=1000)
-    max_input_chars: int = Field(default=24000, ge=1000, le=100000)
+    max_input_chars: int = Field(default=60000, ge=1000, le=100000)
 
     @model_validator(mode="after")
     def configured(self) -> AI:

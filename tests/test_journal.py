@@ -161,7 +161,7 @@ async def test_explicit_verification_detects_missed_deletion(store, config, cred
             yield
 
     reader.client = SimpleNamespace(
-        get_messages=AsyncMock(side_effect=[[], [None]]), iter_messages=empty
+        get_messages=AsyncMock(return_value=[None]), iter_messages=empty
     )
     await reader.reconcile(store.sources()[0])
     assert store.journal_stats()["deleted"] == 1
@@ -206,7 +206,6 @@ async def test_incomplete_verification_does_not_invent_deletions(store, config, 
     with pytest.raises(ReaderError, match="Incomplete"):
         await reader.reconcile(store.sources()[0])
     assert store.journal_stats()["deleted"] == 0
-    assert store.get(f"verify:{SOURCE}", 0) == 0
 
 
 async def test_channel_service_events_are_journaled_live(store, config, credentials):

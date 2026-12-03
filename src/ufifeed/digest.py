@@ -19,6 +19,7 @@ from ufifeed.codex_provider import CodexError
 from ufifeed.codex_provider import complete as codex_complete
 from ufifeed.config import Config, Credentials, Schedule
 from ufifeed.language import LANGUAGES, digest_labels, language_code, news_keywords
+from ufifeed.ranking import select
 from ufifeed.store import Store
 from ufifeed.timeutil import latest_slot, local_slot, parse, stamp, utcnow
 
@@ -135,39 +136,6 @@ def select_ai_items(rows: list[dict], topics: list[str], exclude: list[str]) -> 
     ]
 
 
-def batches(records: list[dict], budget: int) -> list[list[dict]]:
-    """Pack complete input, splitting long text without dropping any characters."""
-    output, current = [], []
-    for record in records:
-        remaining = record["text"]
-        while True:
-            trial = {**record, "text": remaining}
-            if len(json.dumps([*current, trial], ensure_ascii=False)) <= budget:
-                current.append(trial)
-                break
-            if current:
-                output.append(current)
-                current = []
-                continue
-            low, high = 0, len(remaining)
-            while low < high:
-                middle = (low + high + 1) // 2
-                if (
-                    len(json.dumps([{**record, "text": remaining[:middle]}], ensure_ascii=False))
-                    <= budget
-                ):
-                    low = middle
-                else:
-                    high = middle - 1
-            if low == 0:
-                raise DigestError("Message metadata exceeds the AI input budget.")
-            output.append([{**record, "text": remaining[:low]}])
-            remaining = remaining[low:]
-    if current:
-        output.append(current)
-    return output
-
-
 def render_parts(
     header: str, entries: list[str], *, continuation: str = " (continued)"
 ) -> list[str]:
@@ -202,17 +170,11 @@ async def analyze(
     *,
     language: str,
     profile: str,
-    stage: str,
-    final: bool,
 ) -> list[dict]:
-    limit = config.digest.max_items if final else min(30, max(1, config.ai.max_input_chars // 500))
-    if final and profile == "group":
+    limit = config.digest.max_items
+    if profile == "group":
         limit = min(limit, 3)
-    text_limit = (
-        (320 if profile == "group" else 1200)
-        if final
-        else min(600, max(80, config.ai.max_input_chars // (limit * 4)))
-    )
+    text_limit = 320 if profile == "group" else 1200
     objective = (
         "Combine reporting from ALL channels into an overall picture, organized by topic. "
         "Set the topic field to exactly one code according to the story's main angle: "
@@ -231,7 +193,7 @@ async def analyze(
         "Use editorial_weight as a modest ranking signal. Give substantive analysis from "
         "infrequent sources extra consideration and avoid volume bias from busy news feeds. "
         "Frequency measures neither credibility nor relevance. Rank by impact, evidence and "
-        "novelty first. Retain rare substantive findings during intermediate synthesis. "
+        "novelty first. A story listed in also_reported_by was carried by several sources. "
         "Explain what changed and why it matters, attribute uncertainty and skip ads."
         if profile == "world"
         else "Summarize discussions in this ONE group chat: main topics, participant positions, "
@@ -252,14 +214,9 @@ async def analyze(
         "Deleted messages deserve review: identify substantive revelations or reversals, preserve "
         "qualifications, and say when evidence was deleted. Deletion does not establish truth "
         "or importance. Media with no text has unknown content; never invent its contents. "
-        f"Stage: {stage}. "
-        + (
-            "Produce the final synthesis. "
-            if final
-            else "Extract compact findings for later synthesis; retain events and disputed claims, "
-            "deleted material, discussion outcomes and reaction signals with original references. "
-        )
-        + f"Return at most {limit} points, at most {text_limit} characters per point. "
+        "The input is a pre-ranked selection from the window and long texts may be cut off. "
+        "Report only what matters most; fewer strong points are better than filler. "
+        f"Return at most {limit} points, at most {text_limit} characters per point. "
         'Return only JSON: {"items":[{"title":"short informative headline",'
         '"text":"details and implications","refs":[1,2]}]}. '
         "The title and details must both use the requested language. "
@@ -269,7 +226,7 @@ async def analyze(
     key = hashlib.sha256(
         json.dumps(
             {
-                "version": 5,
+                "version": 6,
                 "prompt": system,
                 "records": records,
                 "provider": config.ai.provider,
@@ -345,33 +302,35 @@ async def analyze(
         ) from None
 
 
-async def analyze_batch(
-    config: Config,
-    credentials: Credentials,
-    store: Store,
-    records: list[dict],
-    *,
-    language: str,
-    profile: str,
-    final: bool,
-) -> list[dict]:
-    # Number references within this batch so adding an earlier day does not change its cache key.
-    refs = dict(enumerate((record["ref"] for record in records), 1))
-    local_records = [{**record, "ref": ref} for ref, record in enumerate(records, 1)]
-    findings = await analyze(
-        config,
-        credentials,
-        store,
-        local_records,
-        language=language,
-        profile=profile,
-        stage="complete input" if final else "input analysis",
-        final=final,
-    )
-    return [
-        {**item, "refs": list(dict.fromkeys(refs[ref] for ref in item["refs"]))}
-        for item in findings
-    ]
+def ai_record(row: dict, text: str, profile: str) -> dict:
+    """Describe a message compactly: absent signals cost no input budget."""
+    record = {
+        "source": row["title"][:100],
+        "date": row["date"][:16],
+        "deleted": bool(row.get("deleted")),
+        "reactions": row.get("reaction_count") or 0,
+        "media": row.get("media_kind"),
+    }
+    if profile == "world":
+        rate = row.get("posts_per_day")
+        record.update(posts_per_day=rate, editorial_weight=editorial_weight(rate))
+        record["source_topics"] = row.get("source_topics")
+    else:
+        reactions = sorted(row.get("reactions") or [], key=lambda r: r["count"], reverse=True)
+        record.update(
+            message_id=row["id"],
+            sender=row.get("sender_id"),
+            reply_to=row.get("reply_to"),
+            topic=row.get("topic_id"),
+            reaction_types=[
+                {"type": r.get("emoji") or r.get("type"), "count": r["count"]}
+                for r in reactions[:3]
+            ],
+            paid_reactions=row.get("paid_reactions") or 0,
+            context_only=row.get("context_only", False),
+        )
+    record = {key: value for key, value in record.items() if value not in (None, False, 0, [])}
+    return {**record, "text": text}
 
 
 async def summarize(
@@ -383,7 +342,9 @@ async def summarize(
     language: str = "en",
     profile: str = "world",
     calendar_zone: ZoneInfo | None = None,
+    coverage: dict | None = None,
 ) -> list[dict]:
+    """Summarize one stream with at most one AI request."""
     language = language_code(language)
     if not config.ai.enabled:
         raise DigestError("AI is not configured on the server; use /mode extractive.")
@@ -391,113 +352,39 @@ async def summarize(
         return []
     if any(not row["ai_allowed"] for row in rows):
         raise DigestError("AI access is not enabled for every selected source.")
-    originals = dict(enumerate(rows, 1))
-    records = [
-        {
-            "ref": ref,
-            "source": row["title"][:100],
-            "message_id": row["id"],
-            "date": row["date"],
-            "edited_at": row.get("edited_at"),
-            "sender": row.get("sender_id"),
-            "reply_to": row.get("reply_to"),
-            "topic": row.get("topic_id"),
-            "deleted": bool(row.get("deleted")),
-            "deleted_at": row.get("deleted_at"),
-            "reactions": row.get("reaction_count") or 0,
-            "reaction_types": [
-                {"type": r.get("emoji") or r.get("type"), "count": r["count"]}
-                for r in sorted(row.get("reactions") or [], key=lambda r: r["count"], reverse=True)[
-                    :8
-                ]
-            ],
-            "paid_reactions": row.get("paid_reactions") or 0,
-            "media": row.get("media_kind"),
-            "context_only": row.get("context_only", False),
-            "text": row["text"],
-        }
-        for ref, row in originals.items()
-    ]
-    source_signals = {}
     if profile == "world":
-        for record, row in zip(records, rows, strict=True):
-            rate = row.get("posts_per_day")
-            signal = {"posts_per_day": rate, "editorial_weight": editorial_weight(rate)}
-            source_signals[record["ref"]] = signal
-            record.update(signal)
-            if row.get("source_topics"):
-                record["source_topics"] = row["source_topics"]
-    if calendar_zone is None:
-        buckets = [records]
-    else:
-        by_day: dict[date, list[dict]] = {}
-        for record in records:
-            day = parse(record["date"]).astimezone(calendar_zone).date()
-            by_day.setdefault(day, []).append(record)
-        buckets = [by_day[day] for day in sorted(by_day)]
-    chunks = []
-    for bucket in buckets:
-        day_chunks = batches(bucket, config.ai.max_input_chars)
-        chunks.extend((chunk, len(day_chunks) == 1) for chunk in day_chunks)
+        rows = [
+            {**row, "editorial_weight": editorial_weight(row.get("posts_per_day"))} for row in rows
+        ]
 
-    progress = {"stream": profile, "messages": len(rows), "input_batches": len(chunks)}
-    store.set("ai_progress", {**progress, "completed_batches": 0})
-    findings = []
-    for index, (chunk, complete_day) in enumerate(chunks, 1):
-        findings.extend(
-            await analyze_batch(
-                config,
-                credentials,
-                store,
-                chunk,
-                language=language,
-                profile=profile,
-                final=complete_day,
-            )
+    def day_of(row: dict) -> date:
+        return parse(row["date"]).astimezone(calendar_zone).date()
+
+    selected = select(
+        rows,
+        lambda row, text: ai_record(row, text, profile),
+        profile=profile,
+        budget=config.ai.max_input_chars,
+        day_of=day_of if calendar_zone else None,
+    )
+    if not selected:
+        raise DigestError("Message metadata exceeds the AI input budget.")
+    originals: dict[int, dict] = {}
+    records = []
+    for record, cited in selected:
+        refs = list(range(len(originals) + 1, len(originals) + len(cited) + 1))
+        originals.update(zip(refs, cited, strict=True))
+        records.append({**({"refs": refs} if len(refs) > 1 else {"ref": refs[0]}), **record})
+
+    if coverage is not None:
+        coverage.update(
+            selected=sum(not record.get("context_only") for record in records),
+            messages=sum(not row.get("context_only") for row in rows),
         )
-        store.set("ai_progress", {**progress, "completed_batches": index})
-    result = findings
-    if len(chunks) > 1:
-        for level in range(12):
-            if not findings:
-                break
-            if profile == "world":
-                for finding in findings:
-                    signal = max(
-                        (source_signals[ref] for ref in finding["refs"]),
-                        key=lambda source: source["editorial_weight"],
-                    )
-                    finding.update(signal)
-                    topics = {
-                        topic
-                        for ref in finding["refs"]
-                        for topic in originals[ref].get("source_topics", [])
-                    }
-                    if topics:
-                        finding["source_topics"] = sorted(topics)
-            groups = batches(findings, config.ai.max_input_chars)
-            reduced = []
-            for group in groups:
-                reduced.extend(
-                    await analyze(
-                        config,
-                        credentials,
-                        store,
-                        group,
-                        language=language,
-                        profile=profile,
-                        stage=f"synthesis {level}",
-                        final=len(groups) == 1,
-                    )
-                )
-            findings = reduced
-            if len(groups) == 1:
-                break
-        else:
-            raise DigestError(
-                "Analysis did not converge within the synthesis limit; partial work is saved."
-            )
-        result = findings
+    progress = {"stream": profile, "messages": len(rows), "selected": len(records)}
+    store.set("ai_progress", {**progress, "state": "running"})
+    result = await analyze(config, credentials, store, records, language=language, profile=profile)
+    store.set("ai_progress", {**progress, "state": "done"})
     return [
         {
             "title": item.get("title", ""),
@@ -572,6 +459,7 @@ class Digests:
         parts = []
         for key in sorted(streams, key=lambda key: (key != "world", str(key))):
             stream = streams[key]
+            coverage: dict[str, int] = {}
             if key == "world":
                 self.set_channel_context(
                     stream,
@@ -591,6 +479,7 @@ class Digests:
                     language=language,
                     profile="world" if key == "world" else "group",
                     calendar_zone=zone if publication_window else None,
+                    coverage=coverage,
                 )
             else:
                 ranked = sorted(
@@ -653,9 +542,7 @@ class Digests:
                     else f"{header}\n<b>{section}</b>"
                 )
                 if mode == "ai" and key != "world":
-                    section_header += "\n" + labels["ai_input_coverage"].format(
-                        sources=len({r["source_id"] for r in stream}), messages=len(stream)
-                    )
+                    section_header += "\n" + labels["ai_input_coverage"].format(**coverage)
                 entries = [self.render_entry(summary, labels) for summary in items]
                 parts.extend(
                     render_parts(

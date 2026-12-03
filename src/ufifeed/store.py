@@ -566,25 +566,15 @@ class Store:
             self._set("content_epoch", self.get("content_epoch", 0) + 1)
             self._invalidate_pending()
 
-    def verification_ids(self, source_id: int) -> tuple[list[int], int]:
-        recent = [
+    def stored_ids(self, source_id: int, low: int, high: int) -> list[int]:
+        return [
             r[0]
             for r in self.conn.execute(
-                "SELECT id FROM messages WHERE source_id=? AND deleted=0 "
-                "ORDER BY id DESC LIMIT 200",
-                (source_id,),
+                "SELECT id FROM messages WHERE source_id=? AND deleted=0 AND id BETWEEN ? AND ? "
+                "ORDER BY id",
+                (source_id, low, high),
             )
         ]
-        cursor = self.get(f"verify:{source_id}", 0)
-        older = [
-            r[0]
-            for r in self.conn.execute(
-                "SELECT id FROM messages WHERE source_id=? AND deleted=0 AND id>? "
-                "ORDER BY id LIMIT 100",
-                (source_id, cursor),
-            )
-        ]
-        return sorted(set(recent + older)), older[-1] if older else 0
 
     def channel_history_texts(
         self, source_id: int, start: datetime, end: datetime, *, limit: int

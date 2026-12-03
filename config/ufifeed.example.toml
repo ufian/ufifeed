@@ -14,7 +14,8 @@ retention_days = 0
 [telegram]
 session_path = "secrets/reader.session"
 initial_history_hours = 24
-reconcile_interval_seconds = 300
+# New posts arrive live. History is only re-read this often to fill missed gaps.
+catchup_interval_hours = 6
 # folder_id = 2 # Choose later with /folders and /folder ID.
 
 [digest]
@@ -37,7 +38,8 @@ model = ""
 codex_path = "/usr/local/bin/codex"
 timeout_seconds = 180
 daily_call_limit = 100
-max_input_chars = 24000
+# Size of the single request made per digest stream (world news, then each group).
+max_input_chars = 60000
 # API key: secrets/credentials.json (ai_api_key) or the AI_API_KEY environment variable.
 
 [miniapp]

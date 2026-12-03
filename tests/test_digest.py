@@ -230,25 +230,55 @@ async def test_busy_chat_cannot_hide_other_sources_from_ai_input(
     assert store.get("last_ai_input")["sources"] == 2
 
 
-def test_batches_keep_every_character_and_all_messages():
-    from ufifeed.digest import batches, select_ai_items
+def ranked_row(i, text, source=-1, **extra):
+    return {
+        "id": i,
+        "source_id": source,
+        "title": f"Source {source}",
+        "date": "2026-11-25T10:00:00+00:00",
+        "text": text,
+        "ai_allowed": True,
+        **extra,
+    }
 
-    rows = [
-        {"id": i, "text": f"{i} " + 'quoted "😀" ' * 200, "source_id": i % 5} for i in range(501)
-    ]
-    assert len(select_ai_items(rows, [], [])) == 501
-    records = [{"ref": r["id"], "text": r["text"]} for r in rows]
-    chunks = batches(records, 1000)
+
+def pick(rows, profile="world", budget=1500):
+    from ufifeed.digest import ai_record
+    from ufifeed.ranking import select
+
+    return select(rows, lambda r, t: ai_record(r, t, profile), profile=profile, budget=budget)
+
+
+def test_ranking_keeps_the_significant_posts_within_one_request():
     import json
 
-    assert all(len(json.dumps(chunk, ensure_ascii=False)) <= 1000 for chunk in chunks)
-    for record in records:
-        assert (
-            "".join(
-                part["text"] for chunk in chunks for part in chunk if part["ref"] == record["ref"]
-            )
-            == record["text"]
-        )
+    rows = [ranked_row(i, f"Routine note number {i} " + "filler " * 20) for i in range(200)]
+    rows[150] = ranked_row(150, "Major announcement " + "detail " * 20, reaction_count=500)
+    rows[170] = ranked_row(170, "Retracted statement " + "quote " * 20, deleted=1)
+    selected = pick(rows)
+    assert len(json.dumps([record for record, _ in selected], ensure_ascii=False)) <= 1500
+    assert {150, 170} <= {cited[0]["id"] for _, cited in selected}
+    assert len(selected) < 10
+
+
+def test_retellings_of_one_story_are_merged_and_cite_each_source():
+    story = "Central bank raised interest rates sharply after inflation accelerated again"
+    rows = [ranked_row(1, story, -1), ranked_row(2, story + " today", -2)]
+    rows.append(ranked_row(3, "Astronomers observed a distant exoplanet atmosphere", -3))
+    selected = pick(rows, budget=60000)
+    assert len(selected) == 2
+    merged = next((record, cited) for record, cited in selected if len(cited) == 2)
+    assert merged[0]["also_reported_by"]
+    assert {row["source_id"] for row in merged[1]} == {-1, -2}
+
+
+def test_group_selection_brings_the_question_along_with_its_answer():
+    rows = [ranked_row(i, f"Small talk {i} " + "words " * 30) for i in range(1, 60)]
+    rows[4] = ranked_row(5, "Which route should we take?")
+    rows[30] = ranked_row(
+        31, "The northern one, decided " + "why " * 30, reply_to=5, reaction_count=90
+    )
+    assert {5, 31} <= {cited[0]["id"] for _, cited in pick(rows, "group", 2000)}
 
 
 async def test_world_and_each_group_have_isolated_summaries_with_reactions_and_context(
@@ -298,7 +328,7 @@ async def test_world_and_each_group_have_isolated_summaries_with_reactions_and_c
     assert len(calls) == 3
     assert {r["source"] for r in calls[0][1]} == {"World A", "World B"}
     assert "overall picture" in calls[0][0]
-    assert any(r["deleted"] for r in calls[0][1])
+    assert any(r.get("deleted") for r in calls[0][1])
     chats = {records[0]["source"]: (prompt, records) for prompt, records in calls[1:]}
     prompt, records = chats["Chat A"]
     assert "organic reactions" in prompt and records[0]["reactions"] == 80
@@ -309,7 +339,7 @@ async def test_world_and_each_group_have_isolated_summaries_with_reactions_and_c
     assert store.get("last_ai_input")["messages"] == 4
 
 
-async def test_chunk_analysis_resumes_from_encrypted_cache_after_failure(
+async def test_large_stream_uses_one_request_and_caches_it_encrypted(
     store, config, credentials, item, monkeypatch
 ):
     import json
@@ -326,28 +356,20 @@ async def test_chunk_analysis_resumes_from_encrypted_cache_after_failure(
             "ai_allowed": True,
             "text": str(i) + "x" * 1500,
         }
-        for i in range(3)
+        for i in range(300)
     ]
     calls = []
-    fail = True
 
     async def complete(ai, instructions, records, schema):
-        nonlocal fail
+        assert len(json.dumps(records, ensure_ascii=False)) <= ai.max_input_chars
         calls.append(records)
-        if len(calls) == 2 and fail:
-            from ufifeed.codex_provider import CodexError
-
-            fail = False
-            raise CodexError("Temporary failure")
-        ref = records[0].get("refs", [records[0].get("ref")])[0]
-        return json.dumps({"items": [{"text": "Finding", "refs": [ref]}]})
+        return json.dumps({"items": [{"text": "Finding", "refs": [records[0]["ref"]]}]})
 
     monkeypatch.setattr("ufifeed.digest.codex_complete", complete)
-    with pytest.raises(DigestError, match="Temporary failure"):
-        await summarize(config, credentials, store, rows)
-    first = calls[0]
-    result = await summarize(config, credentials, store, rows)
-    assert result and calls.count(first) == 1
+    assert await summarize(config, credentials, store, rows)
+    assert await summarize(config, credentials, store, rows)
+    assert len(calls) == 1
+    assert store.conn.execute("SELECT calls FROM ai_usage").fetchone()[0] == 1
     assert all(
         b"Finding" not in row[0] for row in store.conn.execute("SELECT payload FROM analysis_cache")
     )
@@ -536,7 +558,7 @@ async def test_dated_digest_reads_retained_posts_without_advancing_schedule(
     assert "Earlier item edited" not in payload
 
 
-async def test_calendar_week_reuses_daily_analysis_and_rechecks_edits(
+async def test_calendar_week_uses_one_request_and_rechecks_edits(
     store, config, credentials, item, monkeypatch
 ):
     import json
@@ -582,13 +604,9 @@ async def test_calendar_week_reuses_daily_analysis_and_rechecks_edits(
     assert calls == [["Second day economy"]]
 
     await digests.manual((first, end))
-    assert calls == [
-        ["Second day economy"],
-        ["First day economy"],
-        ["First day economy", "Second day economy"],
-    ]
+    assert calls == [["Second day economy"], ["First day economy", "Second day economy"]]
     await digests.manual((first, end))
-    assert len(calls) == 3
+    assert len(calls) == 2
 
     store.upsert_live(
         source,
@@ -601,10 +619,7 @@ async def test_calendar_week_reuses_daily_analysis_and_rechecks_edits(
         },
     )
     await digests.manual((first, end))
-    assert calls[3:] == [
-        ["Changed second day economy"],
-        ["First day economy", "Changed second day economy"],
-    ]
+    assert calls[2:] == [["First day economy", "Changed second day economy"]]
     reader.sync_all.assert_not_awaited()
 
 

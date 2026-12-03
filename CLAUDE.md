@@ -31,12 +31,15 @@ the config check inside it.
 
 - `app.py` — starts the tasks: collector, scheduler, housekeeping, delivery, heartbeat, bot
   polling, Mini App. If any critical task exits, the process exits and Docker restarts it.
-- `reader.py` — folder membership, live events, paced history reconciliation, edit/deletion
-  verification, FloodWait handling, adding and muting new sources.
+- `reader.py` — folder membership, live events (the primary feed), infrequent paced catch-up,
+  deletion verification, FloodWait handling, adding and muting new sources. Keep Telegram
+  requests rare: polling got the account rate limited.
 - `store.py` — schema, migrations, Fernet encryption, message versions, subscribers and invites,
   analysis cache, outbox.
-- `digest.py` — message selection, news topics and channel profiles, AI batching with recursive
-  synthesis, HTML rendering, scheduled and manual runs.
+- `digest.py` — message selection, news topics and channel profiles, one AI request per stream,
+  HTML rendering, scheduled and manual runs.
+- `ranking.py` — local importance scoring, story merging and selection within the input budget.
+  Do not add AI calls to cover more messages; improve the ranking instead.
 - `codex_provider.py` — runs Codex CLI as a sandboxed, tool-less JSON summarizer.
 - `bot.py` — owner and subscriber commands, outbox delivery.
 - `miniapp.py` + `web/` — HTTP API authenticated by Telegram `initData`; static frontend with no

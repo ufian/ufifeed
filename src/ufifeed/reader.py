@@ -16,6 +16,10 @@ from ufifeed.timeutil import parse, stamp, utcnow
 
 log = logging.getLogger(__name__)
 HISTORY_INTERVAL_SECONDS = 3.2
+HISTORY_PAGE = 100
+# Live updates are the primary feed. History is only read to fill what they missed.
+RECONNECT_MIN_AGE_SECONDS = 900
+RETRY_SECONDS = 900
 RECONNECT_INITIAL_SECONDS = 5
 
 
@@ -119,7 +123,8 @@ class Reader:
             str(config.telegram.session_path),
             credentials.api_id,
             credentials.api_hash.get_secret_value(),
-            flood_sleep_threshold=0,
+            # Sleep through short waits; longer ones are persisted and pause collection.
+            flood_sleep_threshold=60,
             request_retries=1,
             sequential_updates=True,
             catch_up=True,
@@ -302,8 +307,9 @@ class Reader:
         entities = {}
         skipped = 0
         protected = 0
-        for peer in folder_peers(selected["filter"]):
-            entity = await self.client.get_entity(peer)
+        peers = folder_peers(selected["filter"])
+        # Telethon resolves a list with one request per peer type.
+        for entity in await self.client.get_entity(peers) if peers else []:
             # Personal dialogs and bots are deliberately outside this MVP.
             if not isinstance(entity, (types.Channel, types.Chat)):
                 skipped += 1
@@ -356,6 +362,10 @@ class Reader:
             self.store.redact(source_id, event.id)
 
     async def on_raw(self, update: Any) -> None:
+        if isinstance(update, types.UpdateDialogFilter):
+            if update.id == self.store.get("folder_id"):
+                self.wake.set()
+            return
         if isinstance(
             update, (types.UpdateNewMessage, types.UpdateNewChannelMessage)
         ) and isinstance(update.message, types.MessageService):
@@ -427,6 +437,7 @@ class Reader:
         self.store.set("reader_retry_at", stamp(utcnow() + timedelta(seconds=seconds)))
 
     async def reconcile(self, source: dict) -> None:
+        """Fill gaps left by the live feed, normally with a single history request."""
         source_id = source["id"]
         entity = self.entities.get(source_id) or await self.client.get_entity(source_id)
         if getattr(entity, "noforwards", False):
@@ -434,24 +445,62 @@ class Reader:
             raise ReaderError("This source has protected content; collection is disabled.")
         started = utcnow()
         cursor = source["cursor"]
+        since = parse(source["since"])
         await self.history_pause()
-        newest = await self.client.get_messages(entity, limit=1)
-        snapshot_id = newest[0].id if newest else cursor
+        recent = [m async for m in self.client.iter_messages(entity, limit=HISTORY_PAGE)]
+        if not any(s["id"] == source_id for s in self.store.sources()):
+            return
+        # The latest page also picks up recent edits and reaction counts.
+        refreshed = []
+        for message in recent:
+            data = message_data(message)
+            if data and data["date"] >= since:
+                refreshed.append(data)
+            elif not data:
+                self.store.redact(source_id, message.id)
+        self.store.refresh_page(source_id, refreshed)
+        newest = max((m.id for m in recent), default=cursor)
+        oldest = min((m.id for m in recent), default=0)
+        resumed = bool(source["initialized"] or cursor)
+        if (
+            len(recent) == HISTORY_PAGE
+            and oldest > cursor + 1
+            and (resumed or min(m.date for m in recent) >= since)
+        ):
+            cursor = await self.backfill(
+                entity, source_id, cursor, oldest, None if resumed else since
+            )
+            if cursor is None:
+                return
+        self.store.commit_page(source_id, [], max(cursor, newest))
+        await self.verify_missing(
+            entity,
+            source_id,
+            oldest if len(recent) == HISTORY_PAGE else 0,
+            newest if recent else 2**62,
+            {m.id for m in recent},
+        )
+        self.store.synced(source_id, started)
+
+    async def backfill(
+        self, entity: Any, source_id: int, cursor: int, below: int, since: datetime | None
+    ) -> int | None:
+        """Read forward from the cursor up to the latest page, committing as it goes."""
         kwargs: dict[str, Any] = {
             "reverse": True,
             "limit": None,
             "wait_time": HISTORY_INTERVAL_SECONDS,
+            "max_id": below,
         }
-        kwargs["max_id"] = snapshot_id + 1
-        if source["initialized"] or cursor:
+        if since is None:
             kwargs["min_id"] = cursor
         else:
-            kwargs["offset_date"] = parse(source["since"])
+            kwargs["offset_date"] = since
         page, seen = [], 0
         await self.history_pause()
         async for message in self.client.iter_messages(entity, **kwargs):
             if not any(s["id"] == source_id for s in self.store.sources()):
-                return
+                return None
             cursor = max(cursor, message.id)
             data = message_data(message)
             if data:
@@ -459,60 +508,62 @@ class Reader:
             else:
                 self.store.redact(source_id, message.id)
             seen += 1
-            if seen % 100 == 0:
+            if seen % HISTORY_PAGE == 0:
                 self.store.commit_page(source_id, page, cursor)
                 page = []
                 await asyncio.sleep(0)
-        self.store.commit_page(source_id, page, max(cursor, snapshot_id))
-        self.history_next = asyncio.get_running_loop().time() + HISTORY_INTERVAL_SECONDS
-        # Re-read a bounded recent overlap for edits/deletions missed while offline.
-        await self.history_pause()
-        recent = [
-            m
-            async for m in self.client.iter_messages(
-                entity, limit=100, wait_time=HISTORY_INTERVAL_SECONDS
-            )
-        ]
-        self.history_next = asyncio.get_running_loop().time() + HISTORY_INTERVAL_SECONDS
-        refreshed = []
-        for message in recent:
-            data = message_data(message)
-            if data and data["date"] >= parse(source["since"]):
-                refreshed.append(data)
-            elif not data:
-                self.store.redact(source_id, message.id)
-        self.store.refresh_page(source_id, refreshed)
-        # Detect missed deletions by querying known IDs, never by interpreting history gaps.
-        ids, verification_cursor = self.store.verification_ids(source_id)
-        for offset in range(0, len(ids), 100):
-            batch = ids[offset : offset + 100]
-            await self.history_pause()
-            found = await self.client.get_messages(entity, ids=batch)
-            # A malformed/partial result must not turn into false deletion records.
-            if len(found) != len(batch):
-                raise ReaderError("Incomplete message verification response")
-            if any(
-                message is not None
-                and not isinstance(message, types.MessageEmpty)
-                and message.id != msg_id
-                for msg_id, message in zip(batch, found, strict=True)
-            ):
-                raise ReaderError("Unexpected message verification ID")
-            refreshed, deleted = [], []
-            for msg_id, message in zip(batch, found, strict=True):
-                if message is None or isinstance(message, types.MessageEmpty):
-                    deleted.append(msg_id)
-                elif data := message_data(message):
-                    refreshed.append(data)
-                else:
-                    self.store.redact(source_id, msg_id)
-            self.store.refresh_page(source_id, refreshed)
-            self.store.delete_messages(source_id, deleted)
-            await asyncio.sleep(0)
-        self.store.set(f"verify:{source_id}", verification_cursor)
-        self.store.synced(source_id, started)
+        self.store.commit_page(source_id, page, cursor)
+        return cursor
 
-    async def sync_all(self) -> bool:
+    async def verify_missing(
+        self, entity: Any, source_id: int, low: int, high: int, present: set[int]
+    ) -> None:
+        """Confirm deletions by ID for stored posts absent from the latest page."""
+        ids = [i for i in self.store.stored_ids(source_id, low, high) if i not in present]
+        ids = ids[-HISTORY_PAGE:]
+        if not ids:
+            return
+        await self.history_pause()
+        found = await self.client.get_messages(entity, ids=ids)
+        # A malformed/partial result must not turn into false deletion records.
+        if len(found) != len(ids):
+            raise ReaderError("Incomplete message verification response")
+        if any(
+            message is not None
+            and not isinstance(message, types.MessageEmpty)
+            and message.id != msg_id
+            for msg_id, message in zip(ids, found, strict=True)
+        ):
+            raise ReaderError("Unexpected message verification ID")
+        refreshed, deleted = [], []
+        for msg_id, message in zip(ids, found, strict=True):
+            if message is None or isinstance(message, types.MessageEmpty):
+                deleted.append(msg_id)
+            elif data := message_data(message):
+                refreshed.append(data)
+            else:
+                self.store.redact(source_id, msg_id)
+        self.store.refresh_page(source_id, refreshed)
+        self.store.delete_messages(source_id, deleted)
+
+    def catchup_due(self, source: dict, max_age: float) -> bool:
+        if not source["initialized"] or source["error"] or not source["last_sync"]:
+            return True
+        return (utcnow() - parse(source["last_sync"])).total_seconds() >= max_age
+
+    def next_catchup_delay(self) -> float:
+        interval = self.config.telegram.catchup_interval_hours * 3600
+        ages = [
+            (utcnow() - parse(s["last_sync"])).total_seconds()
+            for s in self.store.sources()
+            if s["last_sync"]
+        ]
+        return max(60.0, interval - max(ages, default=0))
+
+    async def sync_all(self, max_age: float | None = None) -> bool:
+        """Refresh the folder and catch up sources not read within max_age seconds."""
+        if max_age is None:
+            max_age = self.config.telegram.catchup_interval_hours * 3600
         loop = asyncio.get_running_loop()
         requested = loop.time()
         async with self.lock:
@@ -549,6 +600,8 @@ class Reader:
                 and not self.store.get("folder_error")
             )
             for source in self.store.sources():
+                if not self.catchup_due(source, max_age):
+                    continue
                 try:
                     await self.reconcile(source)
                 except errors.FloodWaitError as exc:
@@ -600,13 +653,17 @@ class Reader:
             retry_delay = min(120, retry_delay * 2)
 
     async def reconcile_forever(self) -> None:
+        # After a (re)connect, catch up anything not read very recently.
+        max_age: float | None = RECONNECT_MIN_AGE_SECONDS
         while True:
             self.wake.clear()
-            await self.sync_all()
-            delay = self.config.telegram.reconcile_interval_seconds
+            okay = await self.sync_all(max_age)
+            delay = self.next_catchup_delay() if okay else RETRY_SECONDS
             retry_at = self.store.get("reader_retry_at")
             if retry_at:
-                delay = min(delay, max(1, (parse(retry_at) - utcnow()).total_seconds() + 1))
+                delay = max(1, (parse(retry_at) - utcnow()).total_seconds() + 1)
+            if okay:
+                max_age = None
             try:
                 await asyncio.wait_for(self.wake.wait(), delay)
             except TimeoutError:

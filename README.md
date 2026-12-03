@@ -6,7 +6,7 @@ Application code, comments, documentation, CLI messages, and bot controls are in
 
 ## Features
 
-- Folder selection through `/folders` and `/folder ID`; membership reconciliation every five minutes and before each digest.
+- Folder selection through `/folders` and `/folder ID`. New posts arrive as live updates; folder membership and missed history are re-checked after a reconnect, after a folder edit and every six hours (`telegram.catchup_interval_hours`).
 - Encrypted message journal with observed edit versions, deletion tombstones, reaction changes, reply/topic references and media metadata. Initial import covers the latest 24 hours; live collection continues afterwards.
 - One cross-channel synthesis of important world events, plus a separate discussion summary for every group, with attention to reactions and deleted content. Topic/exclusion filters and source links.
 - AI summaries through authenticated **Codex CLI** or an OpenAI-compatible Chat Completions endpoint, with per-source AI access and citation validation.
@@ -101,7 +101,7 @@ model = "your-model"
 
 Store `ai_api_key` in `state/secrets/credentials.json` or set `AI_API_KEY`. A local endpoint may not require a key. Then enable AI access for the intended sources and run `/mode ai`.
 
-Every eligible message in the window enters bounded batches, including duplicates and retained deleted posts. Long text is split, never silently cropped. Intermediate findings are cached encrypted and merged recursively into the final synthesis. Daily attempt limits and provider limits still apply; incomplete preparation does not advance the window or send a partial result. `/status` reports progress.
+Each digest makes at most one AI request for world news and one per group. Messages are ranked locally first: reactions relative to the source, replies, deletions, corroboration across channels and posting rate. Retellings of one story are merged, and the most significant records that fit `ai.max_input_chars` are sent, so quieter or routine posts may be left out. Results are cached encrypted. Daily attempt limits and provider limits still apply; incomplete preparation does not advance the window or send a partial result. `/status` reports progress.
 
 Only AI-enabled sources cross either backend boundary. Citation IDs and output structure are checked, but that does not prove the model's factual accuracy. Provider errors retain collected data and leave scheduled windows unadvanced. There is no silent fallback to another provider. Telegram's [content licensing terms](https://telegram.org/tos/content-licensing#large-language-models-and-ai) restrict AI use more broadly than training; see [research](docs/research.md) before enabling sources.
 

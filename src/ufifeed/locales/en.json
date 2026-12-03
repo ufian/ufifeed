@@ -5,7 +5,7 @@
   "continued_suffix": " (continued)",
   "empty": "No matching new messages.",
   "ai_sources_only": "Only sources with AI access enabled are included.",
-  "ai_input_coverage": "AI input: {sources} sources, {messages} messages.",
+  "ai_input_coverage": "AI input: {selected} of {messages} messages, ranked by significance.",
   "group_title": "Discussion — {title}",
   "deleted_mark": "[deleted; archived content]",
   "no_text": "No text; media or service event",

@@ -30,57 +30,123 @@ def test_protected_and_disappearing_messages_are_not_collected():
     assert message_data(make_message(3, utcnow(), text=""))["text"] == ""
 
 
-async def test_empty_initial_window_never_imports_old_history_on_second_sync(
-    store,
-    config,
-    credentials,
-):
+def history_client(messages, calls):
+    """A synthetic channel: newest-first latest page, oldest-first backfill, lookup by ID."""
+
+    async def iter_messages(entity, **kwargs):
+        calls.append(kwargs)
+        if kwargs.get("reverse"):
+            for message in sorted(messages.values(), key=lambda m: m.id):
+                if kwargs.get("min_id", 0) < message.id < kwargs["max_id"]:
+                    if "offset_date" not in kwargs or message.date >= kwargs["offset_date"]:
+                        yield message
+        else:
+            for msg_id in sorted(messages, reverse=True)[: kwargs["limit"]]:
+                yield messages[msg_id]
+
+    async def get_messages(entity, *, ids):
+        calls.append({"ids": ids})
+        return [messages.get(msg_id) for msg_id in ids]
+
+    return SimpleNamespace(iter_messages=iter_messages, get_messages=get_messages)
+
+
+def channel_reader(config, credentials, store, messages, calls):
     reader = Reader(config, credentials, store)
+    reader.entities[-1000000000123] = SimpleNamespace(noforwards=False)
+    reader.client = history_client(messages, calls)
+    return reader
+
+
+async def test_empty_initial_window_never_imports_old_history(store, config, credentials):
     old = make_message(50, utcnow() - timedelta(days=10))
     calls = []
-
-    async def history(entity, **kwargs):
-        calls.append(kwargs)
-        if kwargs.get("limit") == 100:
-            yield old
-
-    reader.entities[-1000000000123] = SimpleNamespace(noforwards=False)
-    reader.client = SimpleNamespace(
-        get_messages=AsyncMock(return_value=[old]), iter_messages=history
-    )
+    reader = channel_reader(config, credentials, store, {50: old}, calls)
     await reader.reconcile(store.sources()[0])
     await reader.reconcile(store.sources()[0])
     assert store.sources()[0]["cursor"] == 50
-    assert "offset_date" in calls[0]
-    assert calls[2]["min_id"] == 50
-    assert store.conn.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
+    assert calls == [{"limit": 100}, {"limit": 100}]
+    assert store.journal_stats()["messages"] == 0
+
+
+async def test_quiet_source_costs_one_request_and_a_gap_is_backfilled(store, config, credentials):
+    date = utcnow() - timedelta(minutes=5)
+    messages = {i: make_message(i, date, str(i)) for i in range(1, 11)}
+    calls = []
+    reader = channel_reader(config, credentials, store, messages, calls)
+    await reader.reconcile(store.sources()[0])
+    assert calls == [{"limit": 100}]
+
+    messages.update({i: make_message(i, date, str(i)) for i in range(11, 261)})
+    calls.clear()
+    await reader.reconcile(store.sources()[0])
+    assert len(calls) == 2
+    assert calls[1]["min_id"] == 10 and calls[1]["max_id"] == 161
+    assert store.sources()[0]["cursor"] == 260
+    assert store.journal_stats() == {"messages": 260, "deleted": 0, "events": 260}
+
+
+async def test_only_posts_missing_from_the_latest_page_are_verified(store, config, credentials):
+    date = utcnow() - timedelta(minutes=5)
+    messages = {i: make_message(i, date, str(i)) for i in (10, 20, 30)}
+    calls = []
+    reader = channel_reader(config, credentials, store, messages, calls)
+    await reader.reconcile(store.sources()[0])
+    del messages[20]
+    calls.clear()
+    await reader.reconcile(store.sources()[0])
+    assert calls == [{"limit": 100}, {"ids": [20]}]
+    assert store.journal_stats()["deleted"] == 1
 
 
 async def test_live_event_during_backfill_does_not_skip_middle_messages(store, config, credentials):
-    reader = Reader(config, credentials, store)
     date = utcnow() - timedelta(minutes=5)
-    first, second, live = [make_message(i, date, str(i)) for i in (10, 20, 100)]
+    messages = {i: make_message(i, date, str(i)) for i in range(1, 151)}
+    live = make_message(500, date, "live")
+    calls = []
+    reader = channel_reader(config, credentials, store, messages, calls)
+    original = reader.client.iter_messages
+    seen = []
 
-    async def history(entity, **kwargs):
-        if kwargs.get("limit") == 100:
-            return
-        yield first
-        await reader.on_message(SimpleNamespace(chat_id=-1000000000123, message=live, id=100))
-        yield second
+    async def interrupted(entity, **kwargs):
+        async for message in original(entity, **kwargs):
+            if kwargs.get("reverse") and not seen:
+                seen.append(True)
+                await reader.on_message(
+                    SimpleNamespace(chat_id=-1000000000123, message=live, id=500)
+                )
+            yield message
 
-    reader.entities[-1000000000123] = SimpleNamespace(noforwards=False)
-
-    async def get_messages(entity, *, ids=None, **kwargs):
-        return (
-            [{m.id: m for m in (first, second, live)}[msg_id] for msg_id in ids]
-            if ids
-            else [second]
-        )
-
-    reader.client = SimpleNamespace(get_messages=get_messages, iter_messages=history)
+    reader.client.iter_messages = interrupted
     await reader.reconcile(store.sources()[0])
-    assert store.sources()[0]["cursor"] == 20
-    assert store.conn.execute("SELECT count(*) FROM messages").fetchone()[0] == 3
+    assert store.sources()[0]["cursor"] == 150
+    assert store.journal_stats()["messages"] == 151
+
+
+async def test_recently_read_sources_are_not_requested_again(store, config, credentials):
+    store.set("folder_id", 214)
+    reader = Reader(config, credentials, store)
+    reader.refresh_folder = AsyncMock()
+
+    async def reconcile(source):
+        store.synced(source["id"], utcnow())
+
+    reader.reconcile = AsyncMock(side_effect=reconcile)
+    assert await reader.sync_all()
+    assert await reader.sync_all()
+    reader.reconcile.assert_awaited_once()
+    assert await reader.sync_all(0)
+    assert reader.reconcile.await_count == 2
+    assert 6 * 3600 - 60 < reader.next_catchup_delay() <= 6 * 3600
+
+
+async def test_editing_the_selected_folder_wakes_the_reader(store, config, credentials):
+    store.set("folder_id", 214)
+    reader = Reader(config, credentials, store)
+    await reader.on_raw(types.UpdateDialogFilter(id=7))
+    assert not reader.wake.is_set()
+    await reader.on_raw(types.UpdateDialogFilter(id=214))
+    assert reader.wake.is_set()
 
 
 async def test_changed_folder_requires_its_own_successful_sync(store, config, credentials):
