@@ -69,6 +69,8 @@ async def test_triage_merges_news_and_groups_use_openrouter(setup, item, monkeyp
         assert body["reasoning"] == {"effort": "low"}
         requests.append(body)
         if "into stories" in body["messages"][0]["content"]:
+            posts = json.loads(body["messages"][1]["content"])
+            assert all(post["date"] == item["date"].isoformat()[:16] for post in posts)
             return reply('{"stories":[{"topic":"economy","refs":[1,2,77]}]}')
         # Oversized output and a Markdown fence are tolerated.
         summary = {"items": [{"title": "T" * 300, "text": "Friday " * 200, "refs": [1]}]}
