@@ -319,7 +319,8 @@ async def test_world_and_each_group_have_isolated_summaries_with_reactions_and_c
 
     async def complete(ai, instructions, records, schema):
         calls.append((instructions, records))
-        return json.dumps({"items": [{"text": "Summary", "refs": [records[0]["ref"]]}]})
+        ref = next(r["ref"] for r in records if not r.get("context_only"))
+        return json.dumps({"items": [{"text": "Summary", "refs": [ref]}]})
 
     monkeypatch.setattr("ufifeed.digest.codex_complete", complete)
     parts = await Digests(config, credentials, store, None).build(
