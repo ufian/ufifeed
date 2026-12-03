@@ -129,3 +129,14 @@ def test_key_is_saved_privately_without_touching_other_credentials(tmp_path, mon
         "openrouter_api_key": "or-test",
     }
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_key_can_come_from_its_own_file(tmp_path, monkeypatch):
+    from ufifeed.config import Credentials
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    path = tmp_path / "credentials.json"
+    path.write_text('{"api_id": 1, "api_hash": "h", "bot_token": "t"}')
+    assert not Credentials.load(path).openrouter_api_key.get_secret_value()
+    (tmp_path / "openrouter.key").write_text("or-test\n")
+    assert Credentials.load(path).openrouter_api_key.get_secret_value() == "or-test"

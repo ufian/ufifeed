@@ -51,7 +51,7 @@ tasks = ["triage", "groups"]
 daily_call_limit = 100
 max_input_chars = 60000
 deny_data_collection = true # Only providers that do not store or train on prompts.
-# API key: run `ufifeed openrouter-key`, or set OPENROUTER_API_KEY.
+# API key: secrets/openrouter.key, `ufifeed openrouter-key`, or OPENROUTER_API_KEY.
 
 [miniapp]
 enabled = false

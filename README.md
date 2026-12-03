@@ -105,7 +105,7 @@ Each digest makes at most one summary request for world news and one per group. 
 
 ### OpenRouter for simple tasks
 
-An inexpensive [OpenRouter](https://openrouter.ai) model can take over part of the work in AI mode. Save the key with hidden input, then add to the server config:
+An inexpensive [OpenRouter](https://openrouter.ai) model can take over part of the work in AI mode. Put the key in a private `state/secrets/openrouter.key` file or save it with hidden input, then add to the server config:
 
 ```toml
 [openrouter]

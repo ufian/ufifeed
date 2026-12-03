@@ -170,13 +170,16 @@ class Credentials(BaseModel):
         cls, path: Path = Path("secrets/credentials.json"), *, bot_required: bool = True
     ) -> Credentials:
         saved = json.loads(path.read_text()) if path.exists() else {}
+        key_file = path.parent / "openrouter.key"
+        openrouter_file = key_file.read_text().strip() if key_file.exists() else ""
         data = {
             "api_id": os.environ.get("TELEGRAM_API_ID") or saved.get("api_id", ""),
             "api_hash": os.environ.get("TELEGRAM_API_HASH") or saved.get("api_hash", ""),
             "bot_token": os.environ.get("TELEGRAM_BOT_TOKEN") or saved.get("bot_token", ""),
             "ai_api_key": os.environ.get("AI_API_KEY") or saved.get("ai_api_key", ""),
             "openrouter_api_key": os.environ.get("OPENROUTER_API_KEY")
-            or saved.get("openrouter_api_key", ""),
+            or saved.get("openrouter_api_key", "")
+            or openrouter_file,
         }
         if not data["api_id"] or not data["api_hash"] or (bot_required and not data["bot_token"]):
             raise ValueError("Set TELEGRAM_API_ID, TELEGRAM_API_HASH and TELEGRAM_BOT_TOKEN")
