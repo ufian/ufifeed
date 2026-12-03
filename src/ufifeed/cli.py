@@ -104,6 +104,19 @@ def setup(config_path: Path, credentials_path: Path) -> None:
     print("Owner paired. Run auth, start the app, then send /start to the bot.")
 
 
+def openrouter_key(path: Path) -> None:
+    """Store the key without exposing it in arguments, shell history or logs."""
+    saved = json.loads(path.read_text())
+    key = getpass.getpass("OpenRouter API key (hidden): ").strip()
+    if not key:
+        raise CLIError("No key entered; nothing changed")
+    temporary = path.with_suffix(".tmp")
+    temporary.unlink(missing_ok=True)
+    private_write(temporary, json.dumps({**saved, "openrouter_api_key": key}) + "\n")
+    temporary.replace(path)
+    print("OpenRouter key saved. Enable [openrouter] in the config and restart the app.")
+
+
 async def auth(config: Config, credentials: Credentials, *, use_qr: bool = False) -> None:
     with session_lock(config.telegram.session_path):
         client = TelegramClient(
@@ -205,6 +218,7 @@ def status(config: Config) -> None:
                 "reader_connection",
                 "reader_retry_at",
                 "digest_error",
+                "triage_error",
                 "last_ai_input",
                 "ai_progress",
             )
@@ -238,6 +252,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("setup", "run", "check", "healthcheck", "init-key", "status"):
         commands.add_parser(command)
+    commands.add_parser("openrouter-key", help="Save an OpenRouter API key")
     auth_command = commands.add_parser("auth", help="Authorize the reading account")
     auth_command.add_argument(
         "--qr", action="store_true", help="Approve login from Telegram on phone"
@@ -263,6 +278,9 @@ def main() -> None:
     try:
         if args.command == "setup":
             setup(args.config, args.credentials)
+            return
+        if args.command == "openrouter-key":
+            openrouter_key(args.credentials)
             return
         config = Config.load(args.config)
         if args.command == "check":

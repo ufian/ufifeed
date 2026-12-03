@@ -101,9 +101,26 @@ model = "your-model"
 
 Store `ai_api_key` in `state/secrets/credentials.json` or set `AI_API_KEY`. A local endpoint may not require a key. Then enable AI access for the intended sources and run `/mode ai`.
 
-Each digest makes at most one AI request for world news and one per group. Messages are ranked locally first: reactions relative to the source, replies, deletions, corroboration across channels and posting rate. Retellings of one story are merged, and the most significant records that fit `ai.max_input_chars` are sent, so quieter or routine posts may be left out. Results are cached encrypted. Daily attempt limits and provider limits still apply; incomplete preparation does not advance the window or send a partial result. `/status` reports progress.
+Each digest makes at most one summary request for world news and one per group. Messages are ranked locally first: reactions relative to the source, replies, deletions, corroboration across channels and posting rate. Retellings of one story are merged, and the most significant records that fit `ai.max_input_chars` are sent, so quieter or routine posts may be left out. Results are cached encrypted. Daily attempt limits and provider limits still apply; incomplete preparation does not advance the window or send a partial result. `/status` reports progress.
 
-Only AI-enabled sources cross either backend boundary. Citation IDs and output structure are checked, but that does not prove the model's factual accuracy. Provider errors retain collected data and leave scheduled windows unadvanced. There is no silent fallback to another provider. Telegram's [content licensing terms](https://telegram.org/tos/content-licensing#large-language-models-and-ai) restrict AI use more broadly than training; see [research](docs/research.md) before enabling sources.
+### OpenRouter for simple tasks
+
+An inexpensive [OpenRouter](https://openrouter.ai) model can take over part of the work in AI mode. Save the key with hidden input, then add to the server config:
+
+```toml
+[openrouter]
+enabled = true
+model = "vendor/model" # Choose a model ID on openrouter.ai.
+tasks = ["triage", "groups"]
+```
+
+```bash
+ssh -t ufian@192.168.1.99 /home/ufian/ufifeed/compose run --rm app openrouter-key
+```
+
+`triage` categorizes channel posts and merges retellings of one story before ranking; `groups` writes group summaries; `world` writes the news summary. With the default tasks a digest uses the main provider once, for the news summary. If triage fails, the digest continues with local ranking and `status` shows `triage_error`; a failed summary request fails the digest, with no fallback to another provider. Message text of AI-enabled sources is sent to OpenRouter and the model provider it routes to; `deny_data_collection` (default) excludes providers that store or train on prompts.
+
+Only AI-enabled sources cross any backend boundary. Citation IDs and output structure are checked, but that does not prove the model's factual accuracy. Provider errors retain collected data and leave scheduled windows unadvanced. There is no silent fallback to another provider. Telegram's [content licensing terms](https://telegram.org/tos/content-licensing#large-language-models-and-ai) restrict AI use more broadly than training; see [research](docs/research.md) before enabling sources.
 
 ## Offline bootstrap and operations
 

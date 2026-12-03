@@ -40,6 +40,8 @@ the config check inside it.
   HTML rendering, scheduled and manual runs.
 - `ranking.py` — local importance scoring, story merging and selection within the input budget.
   Do not add AI calls to cover more messages; improve the ranking instead.
+- `openrouter.py` + `triage.py` — optional inexpensive backend: news categorization and story
+  merging, and whichever summaries `openrouter.tasks` routes to it.
 - `codex_provider.py` — runs Codex CLI as a sandboxed, tool-less JSON summarizer.
 - `bot.py` — owner and subscriber commands, outbox delivery.
 - `miniapp.py` + `web/` — HTTP API authenticated by Telegram `initData`; static frontend with no

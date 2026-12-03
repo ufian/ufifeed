@@ -789,8 +789,10 @@ class Store:
             )
         ]
 
-    def reserve_ai_call(self, limit: int) -> bool:
+    def reserve_ai_call(self, limit: int, *, bucket: str = "") -> bool:
         day = utcnow().date().isoformat()
+        if bucket:
+            day = f"{bucket}:{day}"
         with self.conn:
             self.conn.execute("INSERT OR IGNORE INTO ai_usage(day) VALUES (?)", (day,))
             calls = self.conn.execute("SELECT calls FROM ai_usage WHERE day=?", (day,)).fetchone()[

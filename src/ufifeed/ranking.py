@@ -62,9 +62,11 @@ def cluster(rows: list[dict], score: list[float]) -> list[list[int]]:
         words = tokens(rows[index]["text"])
         for lead, members in groups:
             head = rows[members[0]]
-            if bool(head.get("deleted")) == bool(rows[index].get("deleted")) and same_story(
-                lead, words
-            ):
+            if bool(head.get("deleted")) != bool(rows[index].get("deleted")):
+                continue
+            stories = head.get("story"), rows[index].get("story")
+            # A model's grouping, when both posts have one, replaces the word overlap guess.
+            if stories[0] == stories[1] if None not in stories else same_story(lead, words):
                 members.append(index)
                 break
         else:

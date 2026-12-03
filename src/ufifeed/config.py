@@ -86,6 +86,31 @@ class AI(StrictModel):
         return self
 
 
+class OpenRouter(StrictModel):
+    """Optional second backend that takes over simple tasks from the main AI provider."""
+
+    enabled: bool = False
+    model: str = ""
+    # triage: categorize and merge news; groups / world: write those summaries.
+    tasks: list[Literal["triage", "groups", "world"]] = Field(
+        default_factory=lambda: ["triage", "groups"]
+    )
+    timeout_seconds: int = Field(default=120, ge=30, le=600)
+    daily_call_limit: int = Field(default=100, ge=1, le=1000)
+    max_input_chars: int = Field(default=60000, ge=1000, le=200000)
+    # Route only to providers that do not store or train on prompts.
+    deny_data_collection: bool = True
+
+    @model_validator(mode="after")
+    def configured(self) -> OpenRouter:
+        if self.enabled and not self.model.strip():
+            raise ValueError("Set openrouter.model before enabling OpenRouter")
+        return self
+
+    def handles(self, task: str) -> bool:
+        return self.enabled and task in self.tasks
+
+
 class MiniApp(StrictModel):
     enabled: bool = False
     public_url: str = ""
@@ -118,7 +143,14 @@ class Config(StrictModel):
     digest: Digest = Field(default_factory=Digest)
     schedule: Schedule = Field(default_factory=Schedule)
     ai: AI = Field(default_factory=AI)
+    openrouter: OpenRouter = Field(default_factory=OpenRouter)
     miniapp: MiniApp = Field(default_factory=MiniApp)
+
+    @model_validator(mode="after")
+    def openrouter_needs_ai(self) -> Config:
+        if self.openrouter.enabled and not self.ai.enabled:
+            raise ValueError("OpenRouter extends AI mode; enable ai as well")
+        return self
 
     @classmethod
     def load(cls, path: str | Path) -> Config:
@@ -131,6 +163,7 @@ class Credentials(BaseModel):
     api_hash: SecretStr
     bot_token: SecretStr = SecretStr("")
     ai_api_key: SecretStr = SecretStr("")
+    openrouter_api_key: SecretStr = SecretStr("")
 
     @classmethod
     def load(
@@ -142,6 +175,8 @@ class Credentials(BaseModel):
             "api_hash": os.environ.get("TELEGRAM_API_HASH") or saved.get("api_hash", ""),
             "bot_token": os.environ.get("TELEGRAM_BOT_TOKEN") or saved.get("bot_token", ""),
             "ai_api_key": os.environ.get("AI_API_KEY") or saved.get("ai_api_key", ""),
+            "openrouter_api_key": os.environ.get("OPENROUTER_API_KEY")
+            or saved.get("openrouter_api_key", ""),
         }
         if not data["api_id"] or not data["api_hash"] or (bot_required and not data["bot_token"]):
             raise ValueError("Set TELEGRAM_API_ID, TELEGRAM_API_HASH and TELEGRAM_BOT_TOKEN")

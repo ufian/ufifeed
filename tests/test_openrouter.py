@@ -1,0 +1,131 @@
+import json
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from ufifeed.config import Config
+from ufifeed.digest import DigestError, Digests
+from ufifeed.timeutil import utcnow
+
+CHANNELS = (-1000000000123, -1000000000456)
+GROUP = -42
+
+
+@pytest.fixture
+def setup(store, config, credentials, item):
+    config.ai.enabled, config.ai.provider = True, "codex"
+    config.openrouter.enabled, config.openrouter.model = True, "vendor/small"
+    credentials.openrouter_api_key = SecretStr("or-test")
+    store.set("mode", "ai")
+    store.sync_folder(
+        [
+            {"id": CHANNELS[0], "title": "Wire A"},
+            {"id": CHANNELS[1], "title": "Wire B"},
+            {"id": GROUP, "title": "Chat", "kind": "group", "peer_type": "chat"},
+        ],
+        item["date"],
+    )
+    with store.conn:
+        store.conn.execute("UPDATE sources SET ai_allowed=1")
+    store.upsert_live(CHANNELS[0], {**item, "text": "Rates went up"})
+    store.upsert_live(CHANNELS[1], {**item, "text": "The regulator tightened policy"})
+    store.upsert_live(GROUP, {**item, "text": "Shall we meet on Friday?"})
+    return Digests(config, credentials, store, None)
+
+
+def serve(monkeypatch, handler):
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "ufifeed.openrouter.httpx.AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+
+def reply(content):
+    return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+
+def codex(monkeypatch):
+    calls = []
+
+    async def complete(ai, instructions, records, schema):
+        calls.append(records)
+        refs = records[0].get("refs", [records[0].get("ref")])
+        return json.dumps({"items": [{"title": "News", "text": "Rates", "refs": refs}]})
+
+    monkeypatch.setattr("ufifeed.digest.codex_complete", complete)
+    return calls
+
+
+async def test_triage_merges_news_and_groups_use_openrouter(setup, item, monkeypatch):
+    requests = []
+
+    def handler(request):
+        assert request.headers["authorization"] == "Bearer or-test"
+        body = json.loads(request.content)
+        assert body["model"] == "vendor/small"
+        assert body["provider"] == {"data_collection": "deny"}
+        requests.append(body)
+        if "into stories" in body["messages"][0]["content"]:
+            return reply('{"stories":[{"topic":"economy","refs":[1,2,77]}]}')
+        # Oversized output and a Markdown fence are tolerated.
+        summary = {"items": [{"title": "T" * 300, "text": "Friday " * 200, "refs": [1]}]}
+        return reply("```json\n" + json.dumps(summary) + "\n```")
+
+    serve(monkeypatch, handler)
+    calls = codex(monkeypatch)
+    parts = await setup.build(item["date"], utcnow(), preview=True)
+    assert len(requests) == 2 and len(calls) == 1
+    (record,) = calls[0]
+    assert record["topic_hint"] == "economy" and len(record["refs"]) == 2
+    assert record["also_reported_by"]
+    assert any("Friday" in part for part in parts)
+    await setup.build(item["date"], utcnow(), preview=True)
+    assert len(requests) == 2 and len(calls) == 1
+    usage = dict(tuple(r) for r in setup.store.conn.execute("SELECT day,calls FROM ai_usage"))
+    assert sorted(usage.values()) == [1, 2]
+
+
+async def test_failed_triage_keeps_the_digest_on_local_ranking(setup, item, monkeypatch):
+    setup.config.openrouter.tasks = ["triage"]
+    serve(monkeypatch, lambda request: httpx.Response(402, json={"error": "secret body"}))
+    calls = codex(monkeypatch)
+    assert await setup.build(item["date"], utcnow(), preview=True)
+    assert len(calls) == 2
+    assert setup.store.get("triage_error") == "OpenRouter account has insufficient credits"
+
+
+async def test_failed_summary_does_not_fall_back_to_the_main_provider(setup, item, monkeypatch):
+    setup.config.openrouter.tasks = ["world"]
+    serve(monkeypatch, lambda request: reply('{"items":[{"text":"x","refs":[999]}]}'))
+    calls = codex(monkeypatch)
+    with pytest.raises(DigestError):
+        await setup.build(item["date"], utcnow(), preview=True)
+    assert not calls
+
+
+def test_openrouter_requires_a_model_and_ai_mode(config):
+    data = config.model_dump()
+    data["openrouter"].update(enabled=True, model="vendor/small")
+    with pytest.raises(ValueError, match="enable ai"):
+        Config.model_validate(data)
+    data["ai"].update(enabled=True, provider="codex")
+    data["openrouter"]["model"] = ""
+    with pytest.raises(ValueError, match="openrouter.model"):
+        Config.model_validate(data)
+
+
+def test_key_is_saved_privately_without_touching_other_credentials(tmp_path, monkeypatch):
+    from ufifeed.cli import openrouter_key
+
+    path = tmp_path / "credentials.json"
+    path.write_text('{"api_id": 1, "bot_token": "keep"}')
+    monkeypatch.setattr("getpass.getpass", lambda prompt: " or-test ")
+    openrouter_key(path)
+    assert json.loads(path.read_text()) == {
+        "api_id": 1,
+        "bot_token": "keep",
+        "openrouter_api_key": "or-test",
+    }
+    assert path.stat().st_mode & 0o777 == 0o600

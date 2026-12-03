@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import html
 import json
+import logging
 import re
 import uuid
 from collections import Counter
@@ -19,13 +20,27 @@ from ufifeed.codex_provider import CodexError
 from ufifeed.codex_provider import complete as codex_complete
 from ufifeed.config import Config, Credentials, Schedule
 from ufifeed.language import LANGUAGES, digest_labels, language_code, news_keywords
+from ufifeed.openrouter import OpenRouterError
+from ufifeed.openrouter import complete as openrouter_complete
 from ufifeed.ranking import select
 from ufifeed.store import Store
 from ufifeed.timeutil import latest_slot, local_slot, parse, stamp, utcnow
+from ufifeed.triage import triage
+
+log = logging.getLogger(__name__)
 
 NewsTopic = Literal["russia", "russia_ukraine_war", "us", "economy", "ai", "science", "other"]
 NEWS_TOPICS = get_args(NewsTopic)
 TOPIC_PRIORITY = ("russia_ukraine_war", "ai", "science", "economy", "us", "russia")
+TOPIC_GUIDE = (
+    "russia_ukraine_war for Russia's war against Ukraine, including diplomacy directly "
+    "about it; ai for artificial intelligence; science for research findings, scientific "
+    "discoveries, and advances in fields such as medicine, physics, or astronomy; economy "
+    "for economic, business or market "
+    "developments; us for other news about the United States; russia for other news "
+    "about Russia; other for everything else. Prefer the war or a focused topic over "
+    "a country label when it is the main angle."
+)
 
 
 def editorial_weight(posts_per_day: float | None) -> float:
@@ -162,6 +177,27 @@ class AIResult(BaseModel):
     items: list[AISummary] = Field(max_length=30)
 
 
+def uses_openrouter(config: Config, profile: str) -> bool:
+    return config.openrouter.handles("world" if profile == "world" else "groups")
+
+
+def fit_output(content: str, limit: int, text_limit: int) -> str:
+    """Smaller models overshoot sizes; trim that, while references stay strictly validated."""
+    items = json.loads(content)["items"][:limit]
+    fitted = []
+    for item in items:
+        topic = item.get("topic")
+        fitted.append(
+            {
+                "title": str(item.get("title", ""))[:120],
+                "text": str(item.get("text", ""))[:text_limit],
+                "refs": list(item.get("refs") or [])[:5],
+                "topic": topic if topic in NEWS_TOPICS else "other",
+            }
+        )
+    return json.dumps({"items": fitted})
+
+
 async def analyze(
     config: Config,
     credentials: Credentials,
@@ -178,14 +214,9 @@ async def analyze(
     objective = (
         "Combine reporting from ALL channels into an overall picture, organized by topic. "
         "Set the topic field to exactly one code according to the story's main angle: "
-        "russia_ukraine_war for Russia's war against Ukraine, including diplomacy directly "
-        "about it; ai for artificial intelligence; science for research findings, scientific "
-        "discoveries, and advances in fields such as medicine, physics, or astronomy; economy "
-        "for economic, business or market "
-        "developments; us for other news about the United States; russia for other news "
-        "about Russia; other for everything else. Prefer the war or a focused topic over "
-        "a country label when it is the main angle. Merge the same story across sources and "
-        "topics. If a topic has material developments, preserve at least one when space allows. "
+        f"{TOPIC_GUIDE} Merge the same story across sources and "
+        "topics. A topic_hint field, when present, is a preliminary classification. "
+        "If a topic has material developments, preserve at least one when space allows. "
         "posts_per_day is an observed recent publication rate (null means insufficient history). "
         "source_topics lists recurring topics inferred from past posts by this source. "
         "Use this as context for ambiguous headlines. Classify from the actual story, "
@@ -223,15 +254,16 @@ async def analyze(
         "Use a concrete 4–8 word title and plain text without markup. "
         "Cite original message references from ref or refs fields only."
     )
+    cheap = uses_openrouter(config, profile)
     key = hashlib.sha256(
         json.dumps(
             {
-                "version": 6,
+                "version": 7,
                 "prompt": system,
                 "records": records,
-                "provider": config.ai.provider,
-                "model": config.ai.model,
-                "url": config.ai.base_url,
+                "provider": "openrouter" if cheap else config.ai.provider,
+                "model": config.openrouter.model if cheap else config.ai.model,
+                "url": "" if cheap else config.ai.base_url,
             },
             sort_keys=True,
             ensure_ascii=False,
@@ -241,7 +273,8 @@ async def analyze(
     cached = store.cache_get(key)
     if cached is not None:
         return cached
-    if not store.reserve_ai_call(config.ai.daily_call_limit):
+    limit_per_day = config.openrouter.daily_call_limit if cheap else config.ai.daily_call_limit
+    if not store.reserve_ai_call(limit_per_day, bucket="openrouter" if cheap else ""):
         raise DigestError(
             "The daily AI request limit is exhausted (00:00 UTC reset). Partial analysis is saved."
         )
@@ -261,7 +294,19 @@ async def analyze(
     if credentials.ai_api_key.get_secret_value():
         headers["Authorization"] = f"Bearer {credentials.ai_api_key.get_secret_value()}"
     try:
-        if config.ai.provider == "codex":
+        if cheap:
+            content = fit_output(
+                await openrouter_complete(
+                    config.openrouter,
+                    credentials.openrouter_api_key.get_secret_value(),
+                    system,
+                    records,
+                    schema,
+                ),
+                limit,
+                text_limit,
+            )
+        elif config.ai.provider == "codex":
             content = await codex_complete(config.ai, system, records, schema)
         else:
             async with httpx.AsyncClient(
@@ -293,7 +338,7 @@ async def analyze(
         result = [item.model_dump() for item in parsed.items]
         store.cache_put(key, result)
         return result
-    except CodexError as exc:
+    except (CodexError, OpenRouterError) as exc:
         raise DigestError(str(exc)) from None
     except Exception as exc:
         raise DigestError(
@@ -315,6 +360,7 @@ def ai_record(row: dict, text: str, profile: str) -> dict:
         rate = row.get("posts_per_day")
         record.update(posts_per_day=rate, editorial_weight=editorial_weight(rate))
         record["source_topics"] = row.get("source_topics")
+        record["topic_hint"] = row.get("news_topic")
     else:
         reactions = sorted(row.get("reactions") or [], key=lambda r: r["count"], reverse=True)
         record.update(
@@ -344,7 +390,7 @@ async def summarize(
     calendar_zone: ZoneInfo | None = None,
     coverage: dict | None = None,
 ) -> list[dict]:
-    """Summarize one stream with at most one AI request."""
+    """Summarize one stream with at most one summary request."""
     language = language_code(language)
     if not config.ai.enabled:
         raise DigestError("AI is not configured on the server; use /mode extractive.")
@@ -357,6 +403,9 @@ async def summarize(
             {**row, "editorial_weight": editorial_weight(row.get("posts_per_day"))} for row in rows
         ]
 
+    if profile == "world" and config.openrouter.handles("triage"):
+        rows = await categorize(config, credentials, store, rows)
+
     def day_of(row: dict) -> date:
         return parse(row["date"]).astimezone(calendar_zone).date()
 
@@ -364,7 +413,11 @@ async def summarize(
         rows,
         lambda row, text: ai_record(row, text, profile),
         profile=profile,
-        budget=config.ai.max_input_chars,
+        budget=(
+            config.openrouter.max_input_chars
+            if uses_openrouter(config, profile)
+            else config.ai.max_input_chars
+        ),
         day_of=day_of if calendar_zone else None,
     )
     if not selected:
@@ -394,6 +447,22 @@ async def summarize(
         }
         for item in result
     ]
+
+
+async def categorize(
+    config: Config, credentials: Credentials, store: Store, rows: list[dict]
+) -> list[dict]:
+    """Triage only improves the selection, so a digest continues on local ranking without it."""
+    try:
+        result = await triage(
+            config, credentials, store, rows, topics=NEWS_TOPICS, guide=TOPIC_GUIDE
+        )
+    except OpenRouterError as exc:
+        log.warning("News triage failed: %s", type(exc).__name__)
+        store.set("triage_error", str(exc))
+        return rows
+    store.set("triage_error", None)
+    return result
 
 
 class Digests:

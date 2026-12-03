@@ -42,6 +42,17 @@ daily_call_limit = 100
 max_input_chars = 60000
 # API key: secrets/credentials.json (ai_api_key) or the AI_API_KEY environment variable.
 
+[openrouter]
+# Optional: let an inexpensive OpenRouter model take simple tasks from the main provider.
+enabled = false
+model = "" # An OpenRouter model ID, "vendor/model".
+# triage: categorize and merge news; groups: group summaries; world: the news summary.
+tasks = ["triage", "groups"]
+daily_call_limit = 100
+max_input_chars = 60000
+deny_data_collection = true # Only providers that do not store or train on prompts.
+# API key: run `ufifeed openrouter-key`, or set OPENROUTER_API_KEY.
+
 [miniapp]
 enabled = false
 public_url = "https://ufifeed.ufian.com:8443/"
