@@ -4,6 +4,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from ufifeed.codex_provider import CodexError
 from ufifeed.config import Config
 from ufifeed.digest import DigestError, Digests
 from ufifeed.timeutil import utcnow
@@ -106,6 +107,42 @@ async def test_failed_summary_does_not_fall_back_to_the_main_provider(setup, ite
     with pytest.raises(DigestError):
         await setup.build(item["date"], utcnow(), preview=True)
     assert not calls
+
+
+def broken_codex(monkeypatch):
+    async def complete(ai, instructions, records, schema):
+        raise CodexError("Codex exited with status 1; check CLI login status")
+
+    monkeypatch.setattr("ufifeed.digest.codex_complete", complete)
+
+
+def summarizer(request):
+    records = json.loads(json.loads(request.content)["messages"][1]["content"])
+    ref = records[0].get("refs", [records[0].get("ref")])[0]
+    return reply(json.dumps({"items": [{"title": "Fallback", "text": "Rates", "refs": [ref]}]}))
+
+
+async def test_summary_falls_back_when_the_main_provider_fails(setup, item, monkeypatch):
+    setup.config.openrouter.tasks, setup.config.openrouter.fallback = ["groups"], True
+    serve(monkeypatch, summarizer)
+    broken_codex(monkeypatch)
+    parts = await setup.build(item["date"], utcnow(), preview=True)
+    assert "Fallback" in "".join(parts)
+    assert setup.store.get("summary_fallback").startswith("Codex exited")
+
+    # A recovered main provider is used again and clears the notice.
+    calls = codex(monkeypatch)
+    assert "News" in "".join(await setup.build(item["date"], utcnow(), preview=True))
+    assert calls and setup.store.get("summary_fallback") is None
+
+
+async def test_both_providers_failing_reports_both_reasons(setup, item, monkeypatch):
+    setup.config.openrouter.tasks, setup.config.openrouter.fallback = ["groups"], True
+    serve(monkeypatch, lambda request: httpx.Response(402, json={"error": "secret body"}))
+    broken_codex(monkeypatch)
+    with pytest.raises(DigestError, match="Codex exited.*insufficient credits") as caught:
+        await setup.build(item["date"], utcnow(), preview=True)
+    assert "secret" not in str(caught.value)
 
 
 def test_openrouter_requires_a_model_and_ai_mode(config):

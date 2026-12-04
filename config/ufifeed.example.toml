@@ -50,6 +50,7 @@ reasoning_effort = "low" # "", "low", "medium" or "high".
 verify_model = "" # Optional: rechecks the story merges the first model is unsure about.
 # triage: categorize and merge news; groups: group summaries; world: the news summary.
 tasks = ["triage", "groups"]
+fallback = false # Repeat a summary here when the main provider fails.
 daily_call_limit = 100
 max_input_chars = 60000
 deny_data_collection = true # Only providers that do not store or train on prompts.

@@ -296,31 +296,7 @@ async def analyze(
         "Use a concrete 4–8 word title and plain text without markup. "
         "Cite original message references from ref or refs fields only."
     )
-    cheap = uses_openrouter(config, profile)
-    key = hashlib.sha256(
-        json.dumps(
-            {
-                "version": 9,
-                "prompt": system,
-                "records": records,
-                "provider": "openrouter" if cheap else config.ai.provider,
-                "model": config.openrouter.model if cheap else config.ai.model,
-                "url": "" if cheap else config.ai.base_url,
-                **({"reasoning": config.openrouter.reasoning_effort} if cheap else {}),
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        ).encode()
-    ).hexdigest()
     allowed = {ref for record in records for ref in record.get("refs", [record.get("ref")])}
-    cached = store.cache_get(key)
-    if cached is not None:
-        return cached
-    limit_per_day = config.openrouter.daily_call_limit if cheap else config.ai.daily_call_limit
-    if not store.reserve_ai_call(limit_per_day, bucket="openrouter" if cheap else ""):
-        raise DigestError(
-            "The daily AI request limit is exhausted (00:00 UTC reset). Partial analysis is saved."
-        )
     schema = AIResult.model_json_schema()
     item_schema = schema["$defs"]["AISummary"]
     item_schema["required"] = ["title", "text", "refs"]
@@ -333,62 +309,111 @@ async def analyze(
     schema["$defs"]["AISummary"]["properties"]["title"].pop("default", None)
     schema["$defs"]["AISummary"]["properties"]["text"]["maxLength"] = text_limit
     schema["properties"]["items"]["maxItems"] = limit
-    headers = {}
-    if credentials.ai_api_key.get_secret_value():
-        headers["Authorization"] = f"Bearer {credentials.ai_api_key.get_secret_value()}"
-    try:
-        if cheap:
-            content = fit_output(
-                await openrouter_complete(
-                    config.openrouter,
-                    credentials.openrouter_api_key.get_secret_value(),
-                    system,
-                    records,
-                    schema,
-                ),
-                limit,
-                text_limit,
-                allowed,
+
+    async def request(cheap: bool) -> list[dict]:
+        """One backend's answer: cached, or requested and validated."""
+        key = hashlib.sha256(
+            json.dumps(
+                {
+                    "version": 9,
+                    "prompt": system,
+                    "records": records,
+                    "provider": "openrouter" if cheap else config.ai.provider,
+                    "model": config.openrouter.model if cheap else config.ai.model,
+                    "url": "" if cheap else config.ai.base_url,
+                    **({"reasoning": config.openrouter.reasoning_effort} if cheap else {}),
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode()
+        ).hexdigest()
+        cached = store.cache_get(key)
+        if cached is not None:
+            return cached
+        per_day = config.openrouter.daily_call_limit if cheap else config.ai.daily_call_limit
+        if not store.reserve_ai_call(per_day, bucket="openrouter" if cheap else ""):
+            raise DigestError(
+                "The daily AI request limit is exhausted (00:00 UTC reset). "
+                "Partial analysis is saved."
             )
-        elif config.ai.provider == "codex":
-            content = await codex_complete(config.ai, system, records, schema)
-        else:
-            async with httpx.AsyncClient(
-                timeout=config.ai.timeout_seconds, follow_redirects=False
-            ) as client:
-                response = await client.post(
-                    config.ai.base_url.rstrip("/") + "/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": config.ai.model,
-                        "messages": [
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": json.dumps(records, ensure_ascii=False)},
-                        ],
-                        "max_tokens": 6000,
-                        "response_format": {"type": "json_object"},
-                    },
+        try:
+            if cheap:
+                content = fit_output(
+                    await openrouter_complete(
+                        config.openrouter,
+                        credentials.openrouter_api_key.get_secret_value(),
+                        system,
+                        records,
+                        schema,
+                    ),
+                    limit,
+                    text_limit,
+                    allowed,
                 )
-                response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-        parsed = AIResult.model_validate_json(content)
-        if len(parsed.items) > limit:
-            raise ValueError("Too many findings")
-        for item in parsed.items:
-            if not set(item.refs) <= allowed or len(item.text) > text_limit:
-                raise ValueError("Invalid AI references or output size")
-            if re.search(r"(?:https?://|t\.me/|www\.)", item.title + " " + item.text, re.I):
-                raise ValueError("AI generated an unexpected URL")
+            elif config.ai.provider == "codex":
+                content = await codex_complete(config.ai, system, records, schema)
+            else:
+                content = await chat_complete(config, credentials, system, records)
+            parsed = AIResult.model_validate_json(content)
+            if len(parsed.items) > limit:
+                raise ValueError("Too many findings")
+            for item in parsed.items:
+                if not set(item.refs) <= allowed or len(item.text) > text_limit:
+                    raise ValueError("Invalid AI references or output size")
+                if re.search(r"(?:https?://|t\.me/|www\.)", item.title + " " + item.text, re.I):
+                    raise ValueError("AI generated an unexpected URL")
+        except (CodexError, OpenRouterError) as exc:
+            raise DigestError(str(exc)) from None
+        except Exception as exc:
+            raise DigestError(
+                f"AI summary failed: {type(exc).__name__}. "
+                "Collected messages and partial analysis were retained."
+            ) from None
         result = [item.model_dump() for item in parsed.items]
         store.cache_put(key, result)
         return result
-    except (CodexError, OpenRouterError) as exc:
-        raise DigestError(str(exc)) from None
-    except Exception as exc:
-        raise DigestError(
-            f"AI summary failed: {type(exc).__name__}. "
-            "Collected messages and partial analysis were retained."
-        ) from None
+
+    if uses_openrouter(config, profile):
+        return await request(cheap=True)
+    try:
+        result = await request(cheap=False)
+    except DigestError as exc:
+        if not (config.openrouter.enabled and config.openrouter.fallback):
+            raise
+        log.warning("Summary falls back to OpenRouter")
+        store.set("summary_fallback", str(exc))
+        try:
+            return await request(cheap=True)
+        except DigestError as second:
+            raise DigestError(f"{exc} OpenRouter fallback: {second}") from None
+    store.set("summary_fallback", None)
+    return result
+
+
+async def chat_complete(
+    config: Config, credentials: Credentials, system: str, records: list[dict]
+) -> str:
+    headers = {}
+    if credentials.ai_api_key.get_secret_value():
+        headers["Authorization"] = f"Bearer {credentials.ai_api_key.get_secret_value()}"
+    async with httpx.AsyncClient(
+        timeout=config.ai.timeout_seconds, follow_redirects=False
+    ) as client:
+        response = await client.post(
+            config.ai.base_url.rstrip("/") + "/chat/completions",
+            headers=headers,
+            json={
+                "model": config.ai.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": json.dumps(records, ensure_ascii=False)},
+                ],
+                "max_tokens": 6000,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]["content"]
 
 
 def ai_record(row: dict, text: str, profile: str) -> dict:

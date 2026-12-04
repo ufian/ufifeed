@@ -114,13 +114,14 @@ model = "vendor/model" # Choose a model ID on openrouter.ai.
 reasoning_effort = "low" # Keeps reasoning models quick and their answers complete.
 verify_model = "vendor/checker" # Optional second opinion on uncertain duplicates.
 tasks = ["triage", "groups"]
+fallback = true # Repeat a summary here when the main provider fails.
 ```
 
 ```bash
 ssh -t ufian@192.168.1.99 /home/ufian/ufifeed/compose run --rm app openrouter-key
 ```
 
-`triage` categorizes channel posts and merges retellings of one story before ranking; `groups` writes group summaries; `world` writes the news summary. With the default tasks a digest uses the main provider once, for the news summary. If triage fails, the digest continues with local ranking and `status` shows `triage_error`; a failed summary request fails the digest, with no fallback to another provider. Message text of AI-enabled sources is sent to OpenRouter and the model provider it routes to; `deny_data_collection` (default) excludes providers that store or train on prompts.
+`triage` categorizes channel posts and merges retellings of one story before ranking; `groups` writes group summaries; `world` writes the news summary. With the default tasks a digest uses the main provider once, for the news summary. If triage fails, the digest continues with local ranking and `status` shows `triage_error`; a failed summary request routed here fails the digest. With `fallback = true`, a summary that the main provider fails to produce (expired login, usage limit, timeout, invalid answer) is requested from the OpenRouter model instead, and `status` shows the reason in `summary_fallback` until the main provider succeeds again. Message text of AI-enabled sources is sent to OpenRouter and the model provider it routes to; `deny_data_collection` (default) excludes providers that store or train on prompts.
 
 ### Jev for news topics
 
@@ -134,7 +135,7 @@ model = "jev-1.14.0"
 
 The opening of each channel post from AI-enabled sources is then sent to TypeSafe; group messages are not. TypeSafe states that it does not train on requests, but there is no equivalent of `deny_data_collection`, and zero data retention is an enterprise option. If Jev fails, the digest continues with the topics it already has and `status` shows `triage_error`; `last_categorization` shows the size and input tokens of the last run.
 
-Only AI-enabled sources cross any backend boundary. Citation IDs and output structure are checked, but that does not prove the model's factual accuracy. Provider errors retain collected data and leave scheduled windows unadvanced. There is no silent fallback to another provider. Telegram's [content licensing terms](https://telegram.org/tos/content-licensing#large-language-models-and-ai) restrict AI use more broadly than training; see [research](docs/research.md) before enabling sources.
+Only AI-enabled sources cross any backend boundary. Citation IDs and output structure are checked, but that does not prove the model's factual accuracy. Provider errors retain collected data and leave scheduled windows unadvanced. The only fallback to another provider is the opt-in `openrouter.fallback`. Telegram's [content licensing terms](https://telegram.org/tos/content-licensing#large-language-models-and-ai) restrict AI use more broadly than training; see [research](docs/research.md) before enabling sources.
 
 ## Offline bootstrap and operations
 
