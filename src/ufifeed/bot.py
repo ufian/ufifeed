@@ -129,14 +129,18 @@ class Controls:
                 if recipient_id is None:
                     text = await self.reader.add_forwarded_channel(chat.id, chat.username)
                 elif self.store.subscriber(recipient_id):
+                    log.info("Subscriber forward from a %s", chat.type)
                     text = await self.reader.add_forwarded_channel(
                         chat.id, chat.username, recipient_id=recipient_id
                     )
                 else:
+                    log.info("Ignored a forward from a user who is not a subscriber")
                     return
             elif origin is not None:
                 if recipient_id is not None and not self.store.subscriber(recipient_id):
+                    log.info("Ignored a forward from a user who is not a subscriber")
                     return
+                log.info("Forward without a source chat: %s", origin.type)
                 text = "This forward has no source chat. Use /add @username for a public source."
             elif not message.text:
                 return
@@ -177,7 +181,11 @@ class Controls:
         except Exception as exc:
             log.warning("Control command failed: %s", type(exc).__name__)
             text = f"Command failed: {type(exc).__name__}. Try again later."
-        await reply(message, text)
+        try:
+            await reply(message, text)
+        except Exception as exc:
+            # aiogram's own logs are silenced, so a failed answer would otherwise leave no trace.
+            log.warning("Sending the answer failed: %s", type(exc).__name__)
 
     async def add_public_source(self, argument: str, recipient_id: int | None) -> str:
         match = re.fullmatch(
